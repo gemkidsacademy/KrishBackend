@@ -191,9 +191,10 @@ app.add_middleware(
         "https://krish-chat-bot-new.vercel.app",
         "https://chatbot.gemkidsacademy.com.au",
         "http://localhost:3000",
+        "http://localhost:5173",
     ],
     allow_credentials=True,
-    allow_methods=["*"],  # or ["GET", "POST", "OPTIONS"]
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 # -----------------------------
@@ -7778,5 +7779,5 @@ def upload_embeddings_to_db(db: Session = Depends(get_db)):
 # -----------------------------
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("demo_chatbot_backend_2:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("demo_chatbot_backend_2:app", host="0.0.0.0", port=8001, reload=True)
 
