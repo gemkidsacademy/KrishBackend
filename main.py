@@ -190,6 +190,7 @@ app.add_middleware(
         "https://gamified-quiz-peach.vercel.app",
         "https://krish-chat-bot-new.vercel.app",
         "https://chatbot.gemkidsacademy.com.au",
+        "https://chatbot.gemkidsacademy.com",
         "http://localhost:3000",
         "http://localhost:5173",
     ],
