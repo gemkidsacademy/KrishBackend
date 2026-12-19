@@ -1285,7 +1285,9 @@ Rules:
         print("[FATAL ERROR]", e)
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail="Internal server error")
+        # Name the error type (never its message) so failures can be diagnosed
+        # without opening the Railway logs.
+        raise HTTPException(status_code=500, detail=f"Internal server error ({type(e).__name__})")
 
 
 @app.get("/api/website-context/status")
