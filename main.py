@@ -74,6 +74,7 @@ import numpy as np
 # FastAPI responses & middleware
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from auth import AuthMiddleware, issue_token
 
 # Google APIs
 from googleapiclient.discovery import build
@@ -181,6 +182,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+
+# Login token check. Must be added before CORSMiddleware (see auth.py).
+app.add_middleware(AuthMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -702,18 +706,25 @@ class LoginRequestChatbot(BaseModel):
 
 Base.metadata.create_all(bind=engine)
 
-ADMIN_EMAIL = "admin@example.com"
+ADMIN_EMAIL = os.environ.get("CHATBOT_ADMIN_EMAIL")
 ADMIN_NAME = "Admin"
-ADMIN_PASSWORD = "admin123"  # plaintext, will hash
+# Only used to create the first admin on an empty database.
+ADMIN_PASSWORD = os.environ.get("CHATBOT_ADMIN_PASSWORD")
 ADMIN_PHONE = "0000000000"
 ADMIN_CLASS = "Admin"
 
 # Use a session to interact with the database
 with Session(engine) as session:
     # Check if an admin user already exists
-    admin_user = session.query(User).filter_by(email=ADMIN_EMAIL).first()
+    admin_user = (
+        session.query(User).filter_by(email=ADMIN_EMAIL).first()
+        if ADMIN_EMAIL
+        else None
+    )
 
-    if not admin_user:
+    if not ADMIN_EMAIL or not ADMIN_PASSWORD:
+        print("CHATBOT_ADMIN_EMAIL/PASSWORD not set; skipping first-admin setup.")
+    elif not admin_user:
         # Hash the password before storing
         hashed_password = generate_password_hash(ADMIN_PASSWORD)
         
@@ -773,7 +784,7 @@ def send_otp_sms(phone_number: str, otp: int):
         from_=twilio_number,
         to=phone_number
     )
-    print(f"Sent OTP {otp} to {phone_number}, SID: {message.sid}")
+    print(f"Sent OTP, SID: {message.sid}")
 
 
 def calculate_openai_cost(model_name: str, prompt_tokens: int, completion_tokens: int, multiplier: float = 1.0) -> float:
@@ -1392,7 +1403,7 @@ def send_otp_endpoint(data: SendOTPRequest, db: Session = Depends(get_db)):
 
     # Generate OTP
     otp = generate_otp()
-    print(f"[DEBUG] Generated OTP {otp} for phone number {data.phone_number}")
+    print("[DEBUG] Generated OTP")
 
     # Store OTP with expiry
     otp_store[data.phone_number] = {"otp": otp, "expiry": time.time() + 300}  # 5 min expiry
@@ -1567,7 +1578,7 @@ def send_otp_endpoint(
     # Generate OTP
     # --------------------------------------------------
     otp = generate_otp()
-    print(f"[DEBUG] Generated OTP {otp} for email {email}")
+    print("[DEBUG] Generated OTP")
 
     # --------------------------------------------------
     # Store OTP for 5 minutes
@@ -1615,7 +1626,7 @@ def send_otp_endpoint(data: SendOTPRequest, db: Session = Depends(get_db)):
 
     # --- Generate OTP ---
     otp = generate_otp()
-    print(f"[DEBUG] Generated OTP {otp} for email {email}")
+    print("[DEBUG] Generated OTP")
 
     # --- Store OTP keyed by email with 5 min expiry ---
     otp_store[email] = {
@@ -1655,7 +1666,7 @@ def verify_otp(data: VerifyOTPRequest, db: Session = Depends(get_db)):
             raise HTTPException(status_code=400, detail="OTP expired")
 
         if str(data.otp) != str(record["otp"]):
-            print(f"[WARNING] Entered OTP ({data.otp}) does not match stored OTP ({record['otp']})")
+            print("[WARNING] Entered OTP does not match")
             raise HTTPException(status_code=400, detail="Invalid OTP")
 
         print(f"[INFO] OTP for {data.phone_number} is valid")
@@ -1700,7 +1711,11 @@ def verify_otp(data: VerifyOTPRequest, db: Session = Depends(get_db)):
         }
 
         print(f"[INFO] OTP verification complete for user {user.name}")
-        return {"message": "OTP verified successfully", "user": user_info}
+        return {
+            "message": "OTP verified successfully",
+            "access_token": issue_token("student", user.id, "STUDENT"),
+            "user": user_info,
+        }
 
     except HTTPException as e:
         # Re-raise HTTPExceptions so FastAPI handles them normally
@@ -2159,6 +2174,7 @@ def login(
 
         return {
             "message": "Login successful",
+            "access_token": issue_token("admin", admin.username, admin.role, admin.center_code),
             "user": admin_info,
         }
 
@@ -2208,6 +2224,7 @@ def login(
 
     return {
         "message": "Login successful",
+        "access_token": issue_token("student", student.student_id, "STUDENT", student.center_code),
         "user": student_info,
     }
 
@@ -2222,7 +2239,7 @@ async def login(
 
     # Step 1: Log the incoming data
     try:
-        print("DEBUG: Incoming request:", login_request.dict())
+        print("DEBUG: Login request received")
     except Exception as e:
         print("ERROR: Could not print login_request:", e)
 
@@ -2254,8 +2271,6 @@ async def login(
     try:
         from werkzeug.security import check_password_hash
     
-        print("DEBUG: Stored password in DB:", user.password)
-        print("DEBUG: Password provided by user:", password)
         
         password_verified = user.password == password  # plain comparison
         print("DEBUG: Password verification result:", password_verified)
@@ -2330,7 +2345,7 @@ async def login(
             samesite="Lax",
             max_age=3600
         )
-        print(f"DEBUG: Cookie set with session_token={session_token}")
+        print("DEBUG: Cookie set")
     except Exception as e:
         print("ERROR while setting cookie:", e)
 
@@ -2343,10 +2358,9 @@ async def login(
         "email": user.email,
         "class_name": user.class_name,       # added class_name
         "session_token": str(session_token),  # convert to string
-        "public_token": str(public_token)     # convert to string
+        "public_token": str(public_token),    # convert to string
+        "access_token": issue_token("student", user.id, "STUDENT"),
     }
-
-    print("DEBUG: Response content:", response_content)
     print("==================== LOGIN ATTEMPT SUCCESS ====================\n")
 
     return JSONResponse(content=response_content, status_code=200)
