@@ -9,7 +9,8 @@ Google Doc changes.
 | Live guest chatbot checks | `RUN_LIVE_TESTS=1 pytest tests/regression -v` | a few US cents |
 
 The live checks also run from GitHub: **Actions → Regression tests → Run workflow**,
-and every day at 7:00 am Sydney time (summer) / 6:00 am (winter).
+after every change to `main` (5 minutes later, once Railway has deployed),
+and every 5 days at 7:00 am Sydney time (summer) / 6:00 am (winter).
 
 ## Adding a case
 Add an entry to `guest_chatbot_cases.py`: the question, the facts that must
