@@ -19,7 +19,9 @@ class FakeResponse:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
+            err = RuntimeError(f"HTTP {self.status_code}")
+            err.response = self  # like requests.HTTPError
+            raise err
 
 
 PAGES = [
@@ -40,7 +42,7 @@ CENTRES = [
 ANNOUNCEMENTS = [{"title": {"rendered": "Bootcamps &amp; camps open"}, "content": {"rendered": ""}}]
 
 
-def fake_get(url, params=None, timeout=None):
+def fake_get(url, params=None, timeout=None, headers=None):
     if url.endswith("/pages"):
         return FakeResponse(PAGES)
     if url.endswith("/gk_centre"):
@@ -52,6 +54,7 @@ def fake_get(url, params=None, timeout=None):
 
 @pytest.fixture(autouse=True)
 def reset_cache(monkeypatch):
+    wc._cache.clear()
     wc._cache.update(text="", fetched_at=0.0)
     monkeypatch.setattr(wc, "EXTRA_CONTEXT_URL", "")
     yield
@@ -89,10 +92,10 @@ def test_uses_cache_then_keeps_last_good_copy_on_failure(monkeypatch):
 
 
 def test_extra_shared_document(monkeypatch):
-    def get_with_doc(url, params=None, timeout=None):
+    def get_with_doc(url, params=None, timeout=None, headers=None):
         if url == "https://docs.example/export?format=txt":
             return FakeResponse(None, text="Parking is free behind the centre.")
-        return fake_get(url, params, timeout)
+        return fake_get(url, params, timeout, headers)
 
     monkeypatch.setattr(wc, "EXTRA_CONTEXT_URL", "https://docs.example/export?format=txt")
     monkeypatch.setattr(wc.requests, "get", get_with_doc)
@@ -103,12 +106,31 @@ def test_shared_document_behind_sign_in_is_skipped(monkeypatch):
     class Login(FakeResponse):
         url = "https://accounts.google.com/ServiceLogin?continue=..."
 
-    def get_login(url, params=None, timeout=None):
+    def get_login(url, params=None, timeout=None, headers=None):
         if url.startswith("https://docs.example"):
             return Login(None, text="<html>Sign in</html>")
-        return fake_get(url, params, timeout)
+        return fake_get(url, params, timeout, headers)
 
     monkeypatch.setattr(wc, "EXTRA_CONTEXT_URL", "https://docs.example/export?format=txt")
     monkeypatch.setattr(wc.requests, "get", get_login)
     text = wc.get_website_context()
     assert "SHARED NOTES" not in text and "Rouse Hill" in text
+
+
+def test_website_down_after_restart_uses_snapshot_not_doc_alone(monkeypatch, tmp_path):
+    snap = tmp_path / "snap.txt"
+    snap.write_text("## CENTRES\nCentre: Rouse Hill (snapshot)", encoding="utf-8")
+    monkeypatch.setattr(wc, "SNAPSHOT_PATH", str(snap))
+
+    def site_down(url, params=None, timeout=None, headers=None):
+        if url.startswith("https://docs.example"):
+            return FakeResponse(None, text="Bring a water bottle.")
+        return FakeResponse(None, 502)
+
+    monkeypatch.setattr(wc, "EXTRA_CONTEXT_URL", "https://docs.example/export?format=txt")
+    monkeypatch.setattr(wc.requests, "get", site_down)
+    text = wc.get_website_context()
+    assert "Rouse Hill (snapshot)" in text and "Bring a water bottle." in text
+    info = wc.cache_info()
+    assert info["website_source"] == "snapshot"
+    assert any("HTTP 502" in e for e in info["errors"])
