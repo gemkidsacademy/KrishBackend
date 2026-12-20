@@ -127,6 +127,7 @@ user_vectorstores_initialized = {}
 
 MODEL_COST = {
     "gpt-4o-mini": {"input": 0.0015, "output": 0.002},  # USD per 1k tokens
+    "gpt-4.1-mini": {"input": 0.0004, "output": 0.0016},
     "text-embedding-3-small": {"input": 0.0004, "output": 0},
 }
 
@@ -1189,7 +1190,8 @@ def get_openai_usage(db: Session = Depends(get_db)):
 #   2. the passage the admin saves in Chatbot Settings (knowledge_base table).
 GUEST_PASSAGE_MAX_CHARS = 15000
 # Model for guest answers; change in Railway without a code change.
-GUEST_CHAT_MODEL = os.getenv("GUEST_CHAT_MODEL", "gpt-4o-mini")
+GUEST_CHAT_MODEL = os.getenv("GUEST_CHAT_MODEL", "gpt-4.1-mini")
+GUEST_FALLBACK_MODEL = "gpt-4o-mini"
 GUEST_FALLBACK_REPLY = (
     "I don't have that information yet. Please call us on 1300 515 664 or email "
     "info@gemkidsacademy.com.au and our team will help."
@@ -1232,6 +1234,7 @@ Rules:
 - Answer briefly and clearly, usually in 2 to 5 sentences. Use a short list when listing dates, prices, centres or addresses.
 - Use only the information below. Never guess dates, prices, addresses or availability.
 - Parents use different words from the website. Before answering, look through every section below, including page titles, breadcrumbs ("Programs › Holiday Camps › ...") and link paths, which show how pages are grouped. For example, anything listed under Holiday Camps (such as bootcamps) counts as a holiday camp, and "classes" or "courses" means the programs.
+- Never move facts between centres. Only say a camp, course or event runs at a centre if the text says it runs there. If a parent asks about a centre where it isn't listed, say where it is listed (for example "The January bootcamps are only listed at Rouse Hill") and suggest calling 1300 515 664 to check.
 - Treat related questions the same way: "what holiday camps are there?" and "which centres run holiday camps?" should both use the same holiday camp facts, each answered from its own angle.
 - When a page link below is relevant (booking, a centre, a program), include the full link.
 - A centre marked "Coming soon" or "Opening ..." is not open yet; say so.
@@ -1254,11 +1257,24 @@ Rules:
         messages.append({"role": "user", "content": request.query})
 
         print("[STEP] Sending to OpenAI API...")
-        response = openai_client.chat.completions.create(
-            model=GUEST_CHAT_MODEL,
-            messages=messages,
-            temperature=0,
-        )
+        used_model = GUEST_CHAT_MODEL
+        try:
+            response = openai_client.chat.completions.create(
+                model=used_model,
+                messages=messages,
+                temperature=0,
+            )
+        except Exception as model_error:
+            if used_model == GUEST_FALLBACK_MODEL:
+                raise
+            # A wrong or unsupported GUEST_CHAT_MODEL shouldn't take the chat down.
+            print(f"[WARN] {used_model} failed ({type(model_error).__name__}); retrying with {GUEST_FALLBACK_MODEL}")
+            used_model = GUEST_FALLBACK_MODEL
+            response = openai_client.chat.completions.create(
+                model=used_model,
+                messages=messages,
+                temperature=0,
+            )
 
         gpt_answer = response.choices[0].message.content.strip()
 
@@ -1269,13 +1285,13 @@ Rules:
         prompt_tokens = usage.prompt_tokens
         completion_tokens = usage.completion_tokens
 
-        call_cost = calculate_openai_cost(GUEST_CHAT_MODEL, prompt_tokens, completion_tokens, multiplier=1.0)
+        call_cost = calculate_openai_cost(used_model, prompt_tokens, completion_tokens, multiplier=1.0)
         print(f"[INFO] OpenAI API cost for this call: ${call_cost}")
 
         log_openai_usage(
             db=db,
             user_id="guest",
-            model_name=GUEST_CHAT_MODEL,
+            model_name=used_model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cost_usd=call_cost
@@ -1284,7 +1300,7 @@ Rules:
 
         print("==================== GUEST CHATBOT REQUEST END ====================\n")
 
-        return {"snippet": gpt_answer}
+        return {"snippet": gpt_answer, "model": used_model}
 
     except Exception as e:
         print("[FATAL ERROR]", e)
