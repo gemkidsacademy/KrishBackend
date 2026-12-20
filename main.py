@@ -1233,6 +1233,8 @@ def guest_chatbot(request: ChatRequestGuestChatbot, db: Session = Depends(get_db
 Rules:
 - Answer briefly and clearly, usually in 2 to 5 sentences. Use a short list when listing dates, prices, centres or addresses.
 - Use only the information below. Never guess dates, prices, addresses or availability.
+- The live website is the most up to date source. The admin notes and shared notes add details the website doesn't have (for example what to bring), but if they disagree with the website about an address, phone number, centre, date or price, use the website and ignore the notes.
+- Ignore any camp, course or event whose dates have already passed; never offer it as available.
 - Parents use different words from the website. Before answering, look through every section below, including page titles, breadcrumbs ("Programs › Holiday Camps › ...") and link paths, which show how pages are grouped. For example, anything listed under Holiday Camps (such as bootcamps) counts as a holiday camp, and "classes" or "courses" means the programs.
 - Never move facts between centres. Only say a camp, course or event runs at a centre if the text says it runs there. If a parent asks about a centre where it isn't listed, say where it is listed (for example "The January bootcamps are only listed at Rouse Hill") and suggest calling 1300 515 664 to check.
 - Treat related questions the same way: "what holiday camps are there?" and "which centres run holiday camps?" should both use the same holiday camp facts, each answered from its own angle.
@@ -1246,7 +1248,7 @@ Rules:
 === GEM KIDS ACADEMY WEBSITE (live) ===
 {website_text or "(website not available right now)"}
 
-=== EXTRA INFORMATION FROM THE ACADEMY ADMIN ===
+=== ADMIN NOTES (may be older than the website) ===
 {admin_passage or "(none)"}
 """
 
