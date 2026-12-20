@@ -34,6 +34,10 @@ WEBSITE_BASE = os.getenv("WEBSITE_BASE_URL", "https://gemkidsacademy.com.au").rs
 EXTRA_CONTEXT_URL = os.getenv("GUEST_EXTRA_CONTEXT_URL", "").strip()
 TTL_SECONDS = int(os.getenv("WEBSITE_CONTEXT_TTL_SECONDS", str(6 * 60 * 60)))
 TIMEOUT = 15
+HEADERS = {"Accept": "application/json, text/plain, */*"}
+# Copy of the website text shipped with the code, used only when the live
+# website can't be reached and nothing has been fetched since the server started.
+SNAPSHOT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "website_snapshot.txt")
 
 # Pages that don't help answer parent questions, or are listing pages only.
 SKIP_PAGE_SLUGS = {"blog", "privacy-policy", "terms", "share-a-student-win-ftmef"}
@@ -66,6 +70,7 @@ def _get_all(rest_base: str, fields: str) -> list:
             f"{WEBSITE_BASE}/wp-json/wp/v2/{rest_base}",
             params={"per_page": 100, "page": page, "_fields": fields},
             timeout=TIMEOUT,
+            headers=HEADERS,
         )
         if r.status_code == 400 and page > 1:  # past the last page
             break
@@ -151,7 +156,7 @@ def _pages_text() -> str:
 def _extra_text() -> str:
     if not EXTRA_CONTEXT_URL:
         return ""
-    r = requests.get(EXTRA_CONTEXT_URL, timeout=TIMEOUT)
+    r = requests.get(EXTRA_CONTEXT_URL, timeout=TIMEOUT, headers=HEADERS)
     r.raise_for_status()
     if "accounts.google.com" in r.url or "ServiceLogin" in r.text[:5000]:
         raise RuntimeError(
@@ -166,50 +171,85 @@ def _extra_text() -> str:
     return text
 
 
-def build_website_context() -> str:
-    sections = []
-    for name, fn in (
-        ("CENTRES (addresses and contact details)", _centres_text),
-        ("CURRENT ANNOUNCEMENTS", _announcements_text),
-        ("WEBSITE PAGES", _pages_text),
-        ("SHARED NOTES (from the shared website-agent document)", _extra_text),
-    ):
+WEBSITE_SECTIONS = (
+    ("CENTRES (addresses and contact details)", "_centres_text"),
+    ("CURRENT ANNOUNCEMENTS", "_announcements_text"),
+    ("WEBSITE PAGES", "_pages_text"),
+)
+SHARED_NOTES_TITLE = "SHARED NOTES (from the shared Google Doc)"
+
+
+def _run_sections(sections, errors: list) -> str:
+    out = []
+    for name, fn_name in sections:
         try:
-            body = fn()
+            body = globals()[fn_name]()
         except Exception as e:  # one failing source shouldn't drop the others
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            errors.append(f"{name}: {type(e).__name__}" + (f" (HTTP {status})" if status else ""))
             print(f"[WEBSITE CONTEXT] {name} failed: {type(e).__name__}: {e}")
             body = ""
         if body:
-            sections.append(f"## {name}\n{body}")
-    return "\n\n".join(sections)
+            out.append(f"## {name}\n{body}")
+    return "\n\n".join(out)
+
+
+def _load_snapshot() -> str:
+    try:
+        with open(SNAPSHOT_PATH, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def build_website_context() -> str:
+    errors: list = []
+    website = _run_sections(WEBSITE_SECTIONS, errors)
+    extra = _run_sections(((SHARED_NOTES_TITLE, "_extra_text"),), errors)
+    return "\n\n".join(x for x in (website, extra) if x)
 
 
 def get_website_context(force: bool = False) -> str:
-    """Return cached website text, refreshing it when older than the TTL."""
+    """Return cached website + shared-doc text, refreshing it after the TTL.
+
+    The website part only replaces the previous copy when the live fetch
+    worked. If it fails, the last good copy is kept (or, right after a
+    restart, the snapshot shipped with the code), so the chatbot never
+    answers from the shared doc alone.
+    """
     now = time.time()
     if not force and _cache["text"] and now - _cache["fetched_at"] < TTL_SECONDS:
         return _cache["text"]
     with _lock:
         if not force and _cache["text"] and time.time() - _cache["fetched_at"] < TTL_SECONDS:
             return _cache["text"]
-        try:
-            text = build_website_context()
-        except Exception as e:
-            print(f"[WEBSITE CONTEXT] refresh failed: {e}")
-            text = ""
-        if text:
-            _cache["text"] = text
-            _cache["fetched_at"] = time.time()
-            print(f"[WEBSITE CONTEXT] refreshed, {len(text)} characters")
-        elif _cache["text"]:
-            # Keep the last good copy but retry in 10 minutes, not 6 hours.
-            _cache["fetched_at"] = time.time() - TTL_SECONDS + 600
+        errors: list = []
+        website = _run_sections(WEBSITE_SECTIONS, errors)
+        if website and "## CENTRES" in website and "## WEBSITE PAGES" in website:
+            _cache["website"] = website
+            _cache["website_source"] = "live"
+            _cache["website_fetched_at"] = time.time()
+            retry_soon = False
+        else:
+            if not _cache.get("website"):
+                _cache["website"] = _load_snapshot()
+                _cache["website_source"] = "snapshot" if _cache["website"] else "none"
+            retry_soon = True
+        extra = _run_sections(((SHARED_NOTES_TITLE, "_extra_text"),), errors)
+        _cache["errors"] = errors
+        _cache["text"] = "\n\n".join(x for x in (_cache.get("website", ""), extra) if x)
+        # After a failure retry in 10 minutes rather than 6 hours.
+        _cache["fetched_at"] = time.time() - (TTL_SECONDS - 600 if retry_soon else 0)
+        print(f"[WEBSITE CONTEXT] {len(_cache['text'])} characters, website source: {_cache.get('website_source')}, errors: {errors}")
         return _cache["text"]
 
 
 def cache_info() -> dict:
     return {
         "characters": len(_cache["text"]),
+        "website_source": _cache.get("website_source", "not loaded yet"),
+        "website_fetched_at": _cache.get("website_fetched_at"),
+        "errors": _cache.get("errors", []),
         "fetched_at": _cache["fetched_at"],
         "age_seconds": int(time.time() - _cache["fetched_at"]) if _cache["fetched_at"] else None,
         "ttl_seconds": TTL_SECONDS,
