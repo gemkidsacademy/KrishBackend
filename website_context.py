@@ -43,7 +43,7 @@ MAX_PAGE_CHARS = 6000
 MAX_EXTRA_CHARS = 20000
 
 _lock = threading.Lock()
-_cache = {"text": "", "fetched_at": 0.0}
+_cache = {"text": "", "fetched_at": 0.0, "extra_chars": 0}
 
 
 def html_to_text(raw: str) -> str:
@@ -153,10 +153,17 @@ def _extra_text() -> str:
         return ""
     r = requests.get(EXTRA_CONTEXT_URL, timeout=TIMEOUT)
     r.raise_for_status()
+    if "accounts.google.com" in r.url or "ServiceLogin" in r.text[:5000]:
+        raise RuntimeError(
+            "shared document needs a sign-in; share it as 'Anyone with the link can view'"
+        )
     text = r.text
     if "<html" in text[:500].lower():
         text = html_to_text(text)
-    return text.strip()[:MAX_EXTRA_CHARS]
+    text = text.strip()[:MAX_EXTRA_CHARS]
+    _cache["extra_chars"] = len(text)
+    _cache["extra_preview"] = text[:120]
+    return text
 
 
 def build_website_context() -> str:
@@ -170,7 +177,7 @@ def build_website_context() -> str:
         try:
             body = fn()
         except Exception as e:  # one failing source shouldn't drop the others
-            print(f"[WEBSITE CONTEXT] {name} failed: {e}")
+            print(f"[WEBSITE CONTEXT] {name} failed: {type(e).__name__}: {e}")
             body = ""
         if body:
             sections.append(f"## {name}\n{body}")
@@ -207,4 +214,6 @@ def cache_info() -> dict:
         "age_seconds": int(time.time() - _cache["fetched_at"]) if _cache["fetched_at"] else None,
         "ttl_seconds": TTL_SECONDS,
         "extra_document_configured": bool(EXTRA_CONTEXT_URL),
+        "extra_document_characters": _cache.get("extra_chars", 0),
+        "extra_document_preview": _cache.get("extra_preview", ""),
     }

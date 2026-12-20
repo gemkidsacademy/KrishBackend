@@ -9,6 +9,8 @@ import website_context as wc  # noqa: E402
 
 
 class FakeResponse:
+    url = "https://docs.example/export?format=txt"
+
     def __init__(self, data, status=200, text=""):
         self._data, self.status_code, self.text = data, status, text
 
@@ -95,3 +97,18 @@ def test_extra_shared_document(monkeypatch):
     monkeypatch.setattr(wc, "EXTRA_CONTEXT_URL", "https://docs.example/export?format=txt")
     monkeypatch.setattr(wc.requests, "get", get_with_doc)
     assert "Parking is free behind the centre." in wc.get_website_context()
+
+
+def test_shared_document_behind_sign_in_is_skipped(monkeypatch):
+    class Login(FakeResponse):
+        url = "https://accounts.google.com/ServiceLogin?continue=..."
+
+    def get_login(url, params=None, timeout=None):
+        if url.startswith("https://docs.example"):
+            return Login(None, text="<html>Sign in</html>")
+        return fake_get(url, params, timeout)
+
+    monkeypatch.setattr(wc, "EXTRA_CONTEXT_URL", "https://docs.example/export?format=txt")
+    monkeypatch.setattr(wc.requests, "get", get_login)
+    text = wc.get_website_context()
+    assert "SHARED NOTES" not in text and "Rouse Hill" in text
