@@ -11,7 +11,8 @@ on:
         type: boolean
         default: true
   schedule:
-    - cron: "0 20 * * *"   # 20:00 UTC = 7:00 am Sydney (AEDT)
+    # Every 5 days (1st, 6th, 11th ... of the month) at 20:00 UTC = 7:00 am Sydney (AEDT)
+    - cron: "0 20 */5 * *"
 
 jobs:
   offline:
@@ -25,10 +26,17 @@ jobs:
       - run: pytest tests --ignore=tests/regression -v
 
   live:
-    # Daily, and on manual runs, check the deployed chatbot answers.
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.live)
+    # Check the deployed chatbot answers: after each change to main, every
+    # 5 days, and on manual runs.
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.live)
     runs-on: ubuntu-latest
     steps:
+      - name: Wait for Railway to deploy the change
+        if: github.event_name == 'push'
+        run: sleep 300
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
