@@ -39,8 +39,6 @@ ALLOWED_PDFS_CACHE_TTL_SECONDS = 60 * 5
 
 
 
-#Twilio API
-from twilio.rest import Client
 # FastAPI & Pydantic
 from fastapi import FastAPI, Response, Depends, HTTPException, Query, Path, Body, UploadFile, File
 from pydantic import BaseModel, EmailStr
@@ -117,11 +115,6 @@ def australia_now():
 
  
 
-#-------------------------------- for Twilio
-account_sid = os.getenv("TWILIO_ACCOUNT_SID")
-auth_token = os.getenv("TWILIO_AUTH_TOKEN")
-twilio_number = os.getenv("TWILIO_PHONE_NUMBER")
-client = Client(account_sid, auth_token)
 # Temporary in-memory OTP storage
 otp_store = {}
 user_vectorstores_initialized = {} 
@@ -776,16 +769,6 @@ def log_openai_usage(
     db.add(usage_entry)
     db.commit()
 
-# Send OTP SMS
-def send_otp_sms(phone_number: str, otp: int):
-    message = client.messages.create(
-        body=f"Your OTP code is {otp}",
-        from_=twilio_number,
-        to=phone_number
-    )
-    print(f"Sent OTP, SID: {message.sid}")
-
-
 def calculate_openai_cost(model_name: str, prompt_tokens: int, completion_tokens: int, multiplier: float = 1.0) -> float:
     """
     Calculate approximate OpenAI API cost in USD.
@@ -1404,40 +1387,6 @@ def get_openai_usage(days: int = 30):
     except Exception as e:
         return [{"date": "N/A", "amount_usd": 0, "type": f"Error: {str(e)}"}]
         
-"""   
-sending otp using twilio sms services
-@app.post("/send-otp")
-def send_otp_endpoint(data: SendOTPRequest, db: Session = Depends(get_db)):
-    print(f"[DEBUG] Received OTP request for phone number: {data.phone_number}")
-
-    # Check if the phone number exists in the database
-    user = db.query(User).filter(User.phone_number == data.phone_number).first()
-    if not user:
-        print(f"[WARNING] Phone number {data.phone_number} not found in database")
-        raise HTTPException(status_code=404, detail="Phone number not found")
-    
-    print(f"[DEBUG] Phone number {data.phone_number} exists. User ID: {user.id}, Name: {user.name}")
-
-    # Generate OTP
-    otp = generate_otp()
-    print("[DEBUG] Generated OTP")
-
-    # Store OTP with expiry
-    otp_store[data.phone_number] = {"otp": otp, "expiry": time.time() + 300}  # 5 min expiry
-    print(f"[DEBUG] Stored OTP for {data.phone_number} with 5 min expiry")
-
-    # Send OTP via Twilio
-    try:
-        print(f"[DEBUG] Attempting to send OTP to {data.phone_number} via Twilio")
-        send_otp_sms(data.phone_number, otp)
-        print(f"[INFO] Successfully sent OTP to {data.phone_number}")
-    except Exception as e:
-        print(f"[ERROR] Error sending OTP to {data.phone_number}: {e}")
-        raise HTTPException(status_code=500, detail=f"Error sending SMS: {e}")
-
-    return {"message": "OTP sent successfully"}
-"""
-
 def send_otp_email(to_email: str, otp: str):
     # 🔎 TEMP DEBUG — remove after confirming
     print("[DEBUG] SENDGRID KEY PRESENT:", bool(SENDGRID_API_KEY))
@@ -1845,7 +1794,7 @@ def get_welcome_quote():
     print("WELCOME QUOTE(hi there)")
     print("==============================")
 
-    fallback_quotes = [
+    quotes = [
         {
             "quote": "Success is the sum of small efforts, repeated day in and day out.",
             "author": "Robert Collier",
@@ -1868,66 +1817,14 @@ def get_welcome_quote():
         },
     ]
 
-    try:
-        prompt = """
-You are generating a welcome quote for a school student.
+    chosen = random.choice(quotes)
 
-Return exactly ONE short educational or inspirational quote suitable for students.
+    return GamifiedWelcomeQuoteResponse(
+        quote=chosen["quote"],
+        author=chosen["author"],
+    )
 
-Rules:
-- The quote must have a real author.
-- Do not invent authors.
-- Do not include any explanation.
 
-Return ONLY valid JSON in this exact format:
-
-{
-  "quote": "string",
-  "author": "string"
-}
-"""
-
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You generate short motivational educational quotes for students in strict JSON format."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                },
-            ],
-            temperature=0.8,
-        )
-
-        raw_content = response.choices[0].message.content.strip()
-
-        print("Raw GPT quote response:", raw_content)
-
-        parsed = json.loads(raw_content)
-
-        quote = (parsed.get("quote") or "").strip()
-        author = (parsed.get("author") or "").strip()
-
-        if not quote or not author:
-            raise ValueError("Quote or author missing in GPT response")
-
-        return GamifiedWelcomeQuoteResponse(
-            quote=quote,
-            author=author,
-        )
-
-    except Exception as e:
-        print("Error generating welcome quote:", str(e))
-
-        fallback = random.choice(fallback_quotes)
-
-        return GamifiedWelcomeQuoteResponse(
-            quote=fallback["quote"],
-            author=fallback["author"],
-        )
 @app.get("/admin/chatbot/conversation-students")
 def get_chatbot_conversation_students(
     center_code: str,
