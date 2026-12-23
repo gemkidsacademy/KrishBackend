@@ -76,7 +76,12 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from auth import AuthMiddleware, issue_token
 from visitor_time import visitor_now
-from booklet_access import find_term_folder, match_chunks_to_booklets
+from booklet_access import (
+    booklets_for_request,
+    find_term_folders,
+    match_chunks_to_booklets,
+    names_a_term,
+)
 from website_context import get_website_context, cache_info as website_cache_info
 
 # Google APIs
@@ -4082,7 +4087,10 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
     """
     Returns the list of PDFs a student is allowed to access
     based on:
-        Class -> Year -> Current Term
+        Class -> Year -> every Term
+
+    Students may open all of these. When they ask for a booklet without
+    naming a term, use booklets_for_request to pick the current term's.
 
     Returns:
         {
@@ -4090,9 +4098,8 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
             "class_name": ...,
             "student_year": ...,
             "current_term": ...,
-            "folder_id": ...,
             "files": [
-                {"id": "...", "name": "...", "mimeType": "..."},
+                {"id": "...", "name": "...", "mimeType": "...", "term": "term 4"},
                 ...
             ]
         }
@@ -4207,9 +4214,9 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
             return []
 
     # -------------------------
-    # 5. Resolve allowed folder: Class -> Year -> Term
+    # 5. Resolve allowed folders: Class -> Year -> every Term
     # -------------------------
-    resolved_folder_id, resolved_class = find_term_folder(
+    term_folders, resolved_class = find_term_folders(
         get_subfolders,
         DEMO_FOLDER_ID,
         student_classes,
@@ -4217,40 +4224,62 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
         current_term
     )
 
-    if not resolved_folder_id:
-        print("ERROR: Could not resolve a valid folder for this student.")
+    if not term_folders:
+        print("ERROR: Could not resolve any term folder for this student.")
         print("========== GET ALLOWED PDFS END ==========\n")
         return None
 
-    print("DEBUG: Resolved student folder:")
-    print(f"    class     = {resolved_class}")
-    print(f"    year      = {student_year}")
-    print(f"    term      = {current_term}")
-    print(f"    folder_id = {resolved_folder_id}")
+    print("DEBUG: Resolved student folders:")
+    print(f"    class        = {resolved_class}")
+    print(f"    year         = {student_year}")
+    print(f"    current term = {current_term}")
+    print(f"    terms        = {list(term_folders.values())}")
 
     # -------------------------
-    # 6. List PDFs inside resolved folder
+    # 6. List PDFs inside those folders, in one call
     # -------------------------
     try:
-        response = drive_service.files().list(
-            q=(
-                f"'{resolved_folder_id}' in parents "
-                f"and mimeType='application/pdf' "
-                f"and trashed=false"
-            ),
-            spaces="drive",
-            fields="files(id, name, mimeType)"
-        ).execute()
+        in_term_folders = " or ".join(
+            f"'{folder_id}' in parents" for folder_id in term_folders
+        )
+        pdf_files = []
+        page_token = None
+        while True:
+            response = drive_service.files().list(
+                q=(
+                    f"({in_term_folders}) "
+                    f"and mimeType='application/pdf' "
+                    f"and trashed=false"
+                ),
+                spaces="drive",
+                fields="nextPageToken, files(id, name, mimeType, parents)",
+                orderBy="name_natural",
+                pageSize=1000,
+                pageToken=page_token
+            ).execute()
 
-        pdf_files = response.get("files", [])
+            for pdf in response.get("files", []):
+                folder_id = next(
+                    p for p in pdf["parents"] if p in term_folders
+                )
+                pdf_files.append({
+                    "id": pdf["id"],
+                    "name": pdf["name"],
+                    "mimeType": pdf["mimeType"],
+                    "term": term_folders[folder_id]
+                })
+
+            page_token = response.get("nextPageToken")
+            if not page_token:
+                break
 
     except HttpError as e:
-        print("ERROR: Failed to list PDFs inside resolved folder.")
+        print("ERROR: Failed to list PDFs inside the term folders.")
         print(str(e))
         print("========== GET ALLOWED PDFS END ==========\n")
         return None
 
-    print("DEBUG: PDFs found in allowed folder:")
+    print("DEBUG: PDFs found in allowed folders:")
     if not pdf_files:
         print("    No PDFs found.")
     else:
@@ -4266,7 +4295,6 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
         "class_name": student.class_name,
         "student_year": student.student_year,
         "current_term": current_term_record.term_name,
-        "folder_id": resolved_folder_id,
         "files": pdf_files
     }
 
@@ -5737,6 +5765,7 @@ async def search_pdfs(
     print(f"        student_year DB = {student.student_year}")
     allowed_pdf_data = get_allowed_pdfs_for_student(real_student_id, db)
     allowed_pdf_files = allowed_pdf_data.get("files", []) if allowed_pdf_data else []
+    current_term = allowed_pdf_data["current_term"] if allowed_pdf_data else ""
 
     print("[DEBUG] Allowed PDFs for student:")
     for apdf in allowed_pdf_files:
@@ -5788,9 +5817,13 @@ async def search_pdfs(
 
         print("[STATE] Pending PDF selection detected.")
 
+        # The term comes from this reply, else from the question it answers
+        term_source = query if names_a_term(query) else state["pending_query"]
         pdf_choice = resolve_pdf_selection(
             query=query,
-            allowed_pdf_files=allowed_pdf_files
+            allowed_pdf_files=booklets_for_request(
+                term_source, allowed_pdf_files, current_term
+            )
         )
 
         if pdf_choice:
@@ -5881,18 +5914,15 @@ async def search_pdfs(
         year_match = re.search(r"year\s*(\d+)", query_lower)
         query_year = year_match.group(1) if year_match else None
 
-        term_match = re.search(r"term\s*(\d+)", query_lower)
-        query_term = term_match.group(1) if term_match else None
-
         week_match = re.search(r"week\s*(\d+)", query_lower)
         query_week = week_match.group(1) if week_match else None
 
         print(f"[DEBUG] Extracted query_year = {query_year}")
-        print(f"[DEBUG] Extracted query_term = {query_term}")
         print(f"[DEBUG] Extracted query_week = {query_week}")
 
         filtered_pdfs = []
-        for pdf in allowed_pdf_files:
+        # The term the student named, or the current term if they named none
+        for pdf in booklets_for_request(query, allowed_pdf_files, current_term):
             name_lower = pdf.get("name", "").lower()
 
             if query_year and not (
@@ -5904,17 +5934,15 @@ async def search_pdfs(
                 print("[DEBUG] Skipped بسبب year mismatch")
                 continue
 
-            term_matches = re.findall(r"(?:term|t)\s*[_-]*\s*(\d+)", name_lower)
             week_matches = re.findall(r"(?:week|w)\s*[_-]*\s*(\d+)", name_lower)
 
-            print(f"[DEBUG] term_matches = {term_matches}")
             print(f"[DEBUG] week_matches = {week_matches}")
 
-            if (query_term is None or query_term in term_matches) and (query_week is None or query_week in week_matches):
+            if query_week is None or query_week in week_matches:
                 print("[DEBUG] PDF matched filters")
                 filtered_pdfs.append(pdf)
             else:
-                print("[DEBUG] PDF did NOT match term/week filters")
+                print("[DEBUG] PDF did NOT match week filter")
 
         print(f"[DEBUG] filtered_pdfs count = {len(filtered_pdfs)}")
         pdf_urls_to_send = []   # Keep this for backward compatibility
@@ -5989,7 +6017,12 @@ async def search_pdfs(
         # ---------------------------------------------
         # Multiple PDF check
         # ---------------------------------------------
-        if len(allowed_pdf_files) > 1 and selected_pdf is None:
+        page_booklets = booklets_for_request(query, allowed_pdf_files, current_term)
+
+        if selected_pdf is None and len(page_booklets) == 1:
+            selected_pdf = page_booklets[0]
+
+        if len(page_booklets) > 1 and selected_pdf is None:
 
             print("[STATE] Multiple PDFs found.")
 
@@ -6002,7 +6035,7 @@ async def search_pdfs(
 
             pdf_names = "\n".join(
                 f"- {pdf['name']}"
-                for pdf in allowed_pdf_files
+                for pdf in page_booklets
             )
 
             return JSONResponse({
@@ -6016,20 +6049,18 @@ async def search_pdfs(
 
         page_chunks = []
 
-        if booklet_chunks is not None:
+        if selected_pdf is not None:
 
-            for position in allowed_chunks:
+            for position, booklet in allowed_chunks.items():
                 chunk = booklet_chunks[position]
 
                 # Page number must always match
                 if chunk.get("page_number") != page_number:
                     continue
 
-                # If the user selected a booklet, only use chunks from that booklet
-                if selected_pdf is not None:
-
-                    if normalize_pdf_name(chunk.get("pdf_name", "")) != normalize_pdf_name(selected_pdf["name"]):
-                        continue
+                # Only use chunks from the selected booklet
+                if booklet["id"] != selected_pdf["id"]:
+                    continue
 
                 page_chunks.append(chunk)
 
