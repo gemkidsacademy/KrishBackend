@@ -76,6 +76,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from auth import AuthMiddleware, issue_token
 from visitor_time import visitor_now
+from booklet_access import find_term_folder, match_chunks_to_booklets
 from website_context import get_website_context, cache_info as website_cache_info
 
 # Google APIs
@@ -267,8 +268,6 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 cached_vectorstores = TTLCache(maxsize=20, ttl=3600)
-pdf_listing_done = False
-all_pdfs = []
 
 SENDGRID_API_KEY = os.environ.get("SENDGRID_API_KEY")
 
@@ -4208,71 +4207,15 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
             return []
 
     # -------------------------
-    # 5. Build Class -> Year -> Term -> folderId map
+    # 5. Resolve allowed folder: Class -> Year -> Term
     # -------------------------
-    class_folders = get_subfolders(DEMO_FOLDER_ID)
-    print(f"DEBUG: Found Class folders: {[f['name'] for f in class_folders]}")
-
-    folder_map = {}
-
-    for class_folder in class_folders:
-        class_name = class_folder["name"].strip().lower()
-        class_id = class_folder["id"]
-
-        year_folders = get_subfolders(class_id)
-        folder_map[class_name] = {}
-
-        for year_folder in year_folders:
-            year_name = year_folder["name"].strip().lower()
-            year_id = year_folder["id"]
-
-            term_folders = get_subfolders(year_id)
-
-            folder_map[class_name][year_name] = {
-                term["name"].strip().lower(): term["id"]
-                for term in term_folders
-            }
-
-    print("DEBUG: Folder map:")
-    for class_name, years in folder_map.items():
-        print(f"  CLASS: {class_name}")
-        for year_name, terms in years.items():
-            print(f"    YEAR: {year_name}")
-            print(f"      TERMS: {list(terms.keys())}")
-
-    # -------------------------
-    # 6. Resolve allowed folder
-    # -------------------------
-    resolved_folder_id = None
-    resolved_class = None
-
-    for class_key in student_classes:
-        print(f"DEBUG: Checking class '{class_key}' for student...")
-
-        if class_key not in folder_map:
-            print(
-                f"WARNING: Class folder '{class_key}' not found in Drive. "
-                f"Available class folders: {list(folder_map.keys())}"
-            )
-            continue
-
-        if student_year not in folder_map[class_key]:
-            print(
-                f"WARNING: Year folder '{student_year}' not found under class '{class_key}'. "
-                f"Available years: {list(folder_map[class_key].keys())}"
-            )
-            continue
-
-        if current_term not in folder_map[class_key][student_year]:
-            print(
-                f"WARNING: Term '{current_term}' not found under "
-                f"class '{class_key}' -> year '{student_year}'."
-            )
-            continue
-
-        resolved_folder_id = folder_map[class_key][student_year][current_term]
-        resolved_class = class_key
-        break
+    resolved_folder_id, resolved_class = find_term_folder(
+        get_subfolders,
+        DEMO_FOLDER_ID,
+        student_classes,
+        student_year,
+        current_term
+    )
 
     if not resolved_folder_id:
         print("ERROR: Could not resolve a valid folder for this student.")
@@ -4286,7 +4229,7 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
     print(f"    folder_id = {resolved_folder_id}")
 
     # -------------------------
-    # 7. List PDFs inside resolved folder
+    # 6. List PDFs inside resolved folder
     # -------------------------
     try:
         response = drive_service.files().list(
@@ -4328,7 +4271,7 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
     }
 
     # ------------------------------------------------
-    # 8. Save in cache before returning
+    # 7. Save in cache before returning
     # ------------------------------------------------
     set_cached_allowed_pdfs(student_id, result)
     print(f"[ALLOWED PDF CACHE STORE] student_id={student_id}")
@@ -5700,7 +5643,7 @@ async def search_pdfs(
     results = []
     top_chunks = []
     answer_text = ""  # initialize here to append PDF metadata later
-    global user_contexts, user_vectorstores_initialized, pdf_listing_done, all_pdfs
+    global user_contexts, user_vectorstores_initialized
 
     # ------------------ Step 0: Interaction limit ------------------
     user_contexts.setdefault(user_id, [])
@@ -5798,37 +5741,15 @@ async def search_pdfs(
     print("[DEBUG] Allowed PDFs for student:")
     for apdf in allowed_pdf_files:
         print(f"        allowed_pdf name = {apdf.get('name')}, id = {apdf.get('id')}")
-    # ------------------ Step 1: Prepare PDF list ------------------
-    if not pdf_listing_done:
-        print("[INFO] Fetching PDF list from Google Drive for the first time...")
-        all_pdfs = list_pdfs(DEMO_FOLDER_ID)
-        pdf_listing_done = True
+    # ------------------ Step 1: Find this student's booklet chunks ------------------
+    # Answers and links may only use booklets that the viewer will open.
+    # Keep one copy for the whole request, in case the index is rebuilt meanwhile.
+    booklet_index, booklet_chunks = FAISS_INDEX, FAISS_METADATA
+    allowed_chunks = match_chunks_to_booklets(
+        booklet_chunks, allowed_pdf_files, normalize_pdf_name
+    )
+    print(f"[DEBUG] allowed_chunks count = {len(allowed_chunks)}")
 
-    # Normalize class names
-    
-
-    def normalize_path(path: str) -> str:
-        path = path.lower().strip()
-        path = path.replace("  ", " ")
-        path = path.replace(".pdf.pdf", ".pdf")
-        path = path.replace("- ", "-")
-        return path
-     
-    class_names_list = [cn.strip().lower() for cn in class_name.split(",")] if class_name else []
-    #here
-    pdf_files = []
-    for pdf in all_pdfs:
-        pdf_path = pdf.get("path", "")
-        
-        # If no class filter → accept ALL PDFs
-        if not class_names_list:
-            pdf_files.append(pdf)
-            continue
-    
-        # Use robust class matching
-        if matches_class(pdf_path, class_names_list):
-            pdf_files.append(pdf)
-        #here
     #-------- commenting out code for conversation context-------
     # context_gist = get_context_gist(user_id)
     # is_first_query = len(user_contexts[user_id]) == 0
@@ -5925,7 +5846,6 @@ async def search_pdfs(
     )
 
     print(f"[DEBUG] query_intent = {query_intent}")
-    print(f"[DEBUG] pdf_files count before PDF branch: {len(pdf_files)}")
 
     # --------------------------------------------------
     # Exit Page Tutoring Mode
@@ -5954,7 +5874,7 @@ async def search_pdfs(
 
     pdf_urls_to_send = []
     pdfs_to_send = []
-    if pdf_files and query_intent == "PDF_REQUEST":
+    if query_intent == "PDF_REQUEST":
         print("[DEBUG] Entered PDF request branch")
 
         query_lower = query.lower()
@@ -6096,11 +6016,10 @@ async def search_pdfs(
 
         page_chunks = []
 
-        if FAISS_METADATA is not None:
+        if booklet_chunks is not None:
 
-            for chunk in FAISS_METADATA:
-                if chunk.get("page_number") == page_number:
-                    print(chunk.get("pdf_name"))
+            for position in allowed_chunks:
+                chunk = booklet_chunks[position]
 
                 # Page number must always match
                 if chunk.get("page_number") != page_number:
@@ -6194,12 +6113,11 @@ async def search_pdfs(
     print("\n================ ACADEMY RETRIEVAL DEBUG START ================")
     print(f"[DEBUG] Query = {query}")
     print(f"[DEBUG] class_name received = {class_name}")
-    print(f"[DEBUG] pdf_files count = {len(pdf_files)}")
     print(f"[DEBUG] use_context_only = {use_context_only}")
-    print(f"[DEBUG] FAISS_INDEX is None? {FAISS_INDEX is None}")
-    print(f"[DEBUG] FAISS_METADATA is None? {FAISS_METADATA is None}")
+    print(f"[DEBUG] booklet_index is None? {booklet_index is None}")
+    print(f"[DEBUG] booklet_chunks is None? {booklet_chunks is None}")
 
-    faiss_available = FAISS_INDEX is not None and FAISS_METADATA is not None
+    faiss_available = booklet_index is not None and booklet_chunks is not None
     print(f"[DEBUG] faiss_available = {faiss_available}")
 
     if page_context:
@@ -6208,15 +6126,12 @@ async def search_pdfs(
 
         top_chunks = []
         use_gpt_only = False
-    elif pdf_files and not use_context_only:
-        class_list = [cn.strip() for cn in class_name.split(",")] if class_name else []
-        print(f"[DEBUG] class_list = {class_list}")
-
+    elif allowed_chunks and not use_context_only:
         if faiss_available:
-            if FAISS_INDEX is not None:
-                print(f"[DEBUG] FAISS_INDEX.ntotal = {FAISS_INDEX.ntotal}")
-            if FAISS_METADATA is not None:
-                print(f"[DEBUG] len(FAISS_METADATA) = {len(FAISS_METADATA)}")
+            if booklet_index is not None:
+                print(f"[DEBUG] booklet_index.ntotal = {booklet_index.ntotal}")
+            if booklet_chunks is not None:
+                print(f"[DEBUG] len(booklet_chunks) = {len(booklet_chunks)}")
 
             # --------------------------------------------------
             # Step 4.1: Convert query to embedding
@@ -6242,7 +6157,14 @@ async def search_pdfs(
                 try:
                     k = TOP_K
                     print(f"[DEBUG] Running FAISS search with TOP_K={k} ...")
-                    D, I = FAISS_INDEX.search(query_vector, k)
+                    allowed_positions = faiss.IDSelectorBatch(
+                        np.array(list(allowed_chunks), dtype="int64")
+                    )
+                    D, I = booklet_index.search(
+                        query_vector,
+                        k,
+                        params=faiss.SearchParameters(sel=allowed_positions)
+                    )
                     print("[DEBUG] FAISS search complete.")
                     print(f"[DEBUG] Raw FAISS distances = {D}")
                     print(f"[DEBUG] Raw FAISS indices   = {I}")
@@ -6251,19 +6173,20 @@ async def search_pdfs(
                     fallback_reason = "faiss_search_failed"
 
             # --------------------------------------------------
-            # Step 4.3: Build raw_top_chunks BEFORE class filter
+            # Step 4.3: Build raw_top_chunks
             # --------------------------------------------------
             if fallback_reason is None:
                 raw_top_chunks = []
                 for idx, score in zip(I[0], D[0]):
-                    if idx < 0 or idx >= len(FAISS_METADATA):
+                    if idx < 0 or idx >= len(booklet_chunks):
                         continue
 
-                    chunk_meta = FAISS_METADATA[idx].copy()
+                    chunk_meta = booklet_chunks[idx].copy()
                     chunk_meta["score"] = float(score)
+                    chunk_meta["booklet"] = allowed_chunks[idx]
                     raw_top_chunks.append(chunk_meta)
 
-                print(f"[DEBUG] raw_top_chunks BEFORE class filter: {len(raw_top_chunks)}")
+                print(f"[DEBUG] raw_top_chunks: {len(raw_top_chunks)}")
 
                 print("\n================ RAW TOP CHUNKS DEBUG ================")
                 print(f"[DEBUG] Query: {query}")
@@ -6278,33 +6201,8 @@ async def search_pdfs(
                     print(f"chunk_text  = {chunk_text[:1500]}")
                 print("======================================================\n")
 
-                # --------------------------------------------------
-                # TEMP DEBUG: Disable class filtering completely
-                # --------------------------------------------------
                 top_chunks = raw_top_chunks.copy()
-                print("[DEBUG] TEMP: Skipping class-name filtering.")
-                print(f"[DEBUG] top_chunks assigned directly from raw_top_chunks.")
-                print(f"[DEBUG] top_chunks count after TEMP skip = {len(top_chunks)}")
-            # --------------------------------------------------
-            # Step 4.4: Filter raw chunks by class_name
-            # --------------------------------------------------
-            #if fallback_reason is None:
-             #   if class_list:
-              ##     for c in raw_top_chunks:
-                #        pdf_name = normalize_pdf_name(c.get("pdf_name", ""))
-                 #       matched = matches_class(pdf_name, class_list)
-######                   if matched:
-      #                      filtered_chunks.append(c)
-#
- #                   top_chunks = filtered_chunks
-  #              else:
-   #                 top_chunks = raw_top_chunks
 
-    #            print(f"[DEBUG] top_chunks AFTER class filter: {len(top_chunks)}")
-
-     #           if raw_top_chunks and not top_chunks:
-      #              fallback_reason = "all_matches_removed_by_class_filter"
-            print(f"[DEBUG] top_chunks BEFORE class filter: {len(top_chunks)}")
             print("\n================ TOP CHUNKS DEBUG ================")
             print(f"[DEBUG] Query: {query}")
 
@@ -6320,13 +6218,7 @@ async def search_pdfs(
             print("==================================================\n")
 
             # --------------------------------------------------
-            # TEMP DEBUG: Disable class-based filtering
-            # --------------------------------------------------
-            print("[DEBUG] TEMP: Skipping class-name filtering for FAISS chunks.")
-            print(f"[DEBUG] class_list that would have been used = {class_list}")
-            print(f"[DEBUG] top_chunks count after skipping class filter = {len(top_chunks)}")
-            # --------------------------------------------------
-            # Step 4.5: Sort final chunks
+            # Step 4.4: Sort final chunks
             # --------------------------------------------------
             SIMILARITY_THRESHOLD = 0.30
             if top_chunks:
@@ -6361,12 +6253,12 @@ async def search_pdfs(
     else:
         top_chunks = []
         raw_top_chunks = []
-        if not pdf_files:
-            fallback_reason = "no_pdf_files_for_context_search"
+        if not allowed_chunks:
+            fallback_reason = "no_booklet_content_for_student"
         elif use_context_only:
             fallback_reason = "use_context_only_enabled"
 
-    # ------------------ Step 4.6: Decide whether GPT fallback is needed ------------------
+    # ------------------ Step 4.5: Decide whether GPT fallback is needed ------------------
     if not top_chunks and not page_context:
         use_gpt_only = True
 
@@ -6376,7 +6268,7 @@ async def search_pdfs(
     print(f"[DEBUG] fallback_reason           = {fallback_reason}")
     print("================ ACADEMY RETRIEVAL DEBUG END ================\n")
 
-    # ------------------ Step 4.7: Build context string ------------------
+    # ------------------ Step 4.6: Build context string ------------------
     context_texts_str = "\n".join(
         f"PDF: {c.get('pdf_name', 'N/A')} (Page {c.get('page_number', 'N/A')})\n{c.get('chunk_text', '')}"
         for c in top_chunks
@@ -6789,52 +6681,12 @@ async def search_pdfs(
         # --------------------------------------------------
         # Build frontend PDF link for Academy Answer
         # --------------------------------------------------
-        normalized_top_pdf_name = normalize_pdf_name(top_pdf_name or "")
         top_page = top_pdf_page
 
         print("\n================ PDF LINK BUILD DEBUG START ================")
-        print(f"[DEBUG] Looking for PDF: {normalized_top_pdf_name}")
-        print(f"[DEBUG] allowed_pdf_files count = {len(allowed_pdf_files)}")
-        print(f"[DEBUG] pdf_files count = {len(pdf_files)}")
 
-        matched_pdf = None
-
-        # --------------------------------------------------
-        # First preference:
-        # Student's allowed PDFs
-        # --------------------------------------------------
-        for pdf in allowed_pdf_files:
-
-            pdf_name = normalize_pdf_name(pdf.get("name", ""))
-
-            print(f"[DEBUG] allowed_pdf = {pdf_name}")
-
-            if pdf_name == normalized_top_pdf_name:
-                matched_pdf = pdf
-                print("[DEBUG] Found PDF in allowed_pdf_files")
-                break
-
-
-        # --------------------------------------------------
-        # Fallback:
-        # Search the PDFs already loaded for this class
-        # --------------------------------------------------
-        if matched_pdf is None:
-
-            print("[DEBUG] Falling back to pdf_files...")
-
-            for pdf in pdf_files:
-
-                pdf_name = normalize_pdf_name(pdf.get("name", ""))
-
-                print(f"[DEBUG] pdf_files entry = {pdf_name}")
-
-                if pdf_name == normalized_top_pdf_name:
-
-                    matched_pdf = pdf
-                    print("[DEBUG] Found PDF in pdf_files")
-                    break
-
+        # The student's own booklet that this chunk was matched to
+        matched_pdf = top_doc.get("booklet")
 
         # --------------------------------------------------
         # Build frontend URL
