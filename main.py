@@ -149,12 +149,6 @@ print("GCP_SERVICE_ACCOUNT_JSON:", bool(os.getenv("GCP_SERVICE_ACCOUNT_JSON")))
 print("GOOGLE_APPLICATION_CREDENTIALS_JSON:", bool(os.getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON")))
 print("DATABASE_URL:", bool(os.getenv("DATABASE_URL")))
 
-print("OPENAI PREFIX:",
-      os.getenv("OPENAI_API_KEY", "")[:12])
-
-print("SENDGRID PREFIX:",
-      os.getenv("SENDGRID_API_KEY", "")[:12])
-
 print("=======================================\n")
 
 from contextlib import asynccontextmanager
@@ -1451,7 +1445,6 @@ def send_otp_email(to_email: str, otp: str):
 
     # Add these two lines here
     print("[DEBUG] KEY LENGTH:", len(SENDGRID_API_KEY))
-    print("[DEBUG] KEY PREFIX:", SENDGRID_API_KEY[:15] + "...")
 
     message = Mail(
         from_email="noreply@gemkidsacademy.com.au",
