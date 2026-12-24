@@ -12,6 +12,7 @@ Fields:
   any_of        at least one of these must appear
   none_of       none of these may appear (known past mistakes)
   fallback      True if the answer must be the "please call us" reply
+  repeat        ask this many times, for mistakes that only happen sometimes
   valid_until   "YYYY-MM-DD": skip the case after this date (for dated
                 facts such as camp dates and prices that will change)
   added         when and why the case was added
@@ -23,8 +24,24 @@ step with the website: when the website changes, update the case.
 # Mistakes seen in December 2026; they must never come back.
 OLD_PASSAGE_FACTS = ["134 Parkway", "0415 192 349", "holiday-canps", "January 2026"]
 INVENTED_CENTRES = ["Kellyville centre", "Castle Hill"]
+CALLED_OVER = ["have passed", "have already passed", "has passed", "has already passed",
+               "no longer upcoming", "not upcoming"]
 
 CASES = [
+    # valid_until is the day before the first January camp.
+    *({
+        "id": f"january-camps-not-over-{number}",
+        "question": question,
+        "all_of": ["Rouse Hill"],
+        "none_of": CALLED_OVER,
+        "repeat": 5,
+        "valid_until": "2027-01-10",
+        "added": "2026-12-24 gpt-6-luna said January 2027 camps had passed, 1 time in 5",
+    } for number, question in enumerate([
+        "Which centres run holiday camps?",
+        "What holiday camps are coming up?",
+        "Which centre has camps these holidays?",
+    ], 1)),
     {
         "id": "centres-list",
         "question": "Where do you run classes?",

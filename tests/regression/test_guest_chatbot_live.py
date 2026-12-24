@@ -64,6 +64,11 @@ def test_guest_answer(case):
     if until and datetime.date.today() > datetime.date.fromisoformat(until):
         pytest.skip(f"case expired on {until}; update or remove it")
 
+    for _ in range(case.get("repeat", 1)):
+        check(case)
+
+
+def check(case):
     data = ask(case["question"])
     answer = data["snippet"]
     a = _norm(answer)
