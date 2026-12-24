@@ -68,17 +68,25 @@ def test_the_responses_api_gets_its_own_form_of_effort():
 
 
 @pytest.mark.parametrize("status", [400, 403, 404])
-def test_the_older_model_answers_if_the_new_one_is_refused(status):
+def test_the_backup_model_answers_if_the_new_one_is_refused(status):
     fake = FakeOpenAI(refuse=["gpt-6-luna"], status=status)
     ai_models.chat(fake.client, effort="low", **ASK)
-    assert fake.models == ["gpt-6-luna", "gpt-4.1-mini"]
-    assert fake.sent[1] == {**ASK, "model": "gpt-4.1-mini"}
+    assert fake.models == ["gpt-6-luna", "gpt-5.6-luna"]
+    assert fake.sent[1] == {
+        "messages": ASK["messages"], "model": "gpt-5.6-luna", "reasoning_effort": "low"}
 
 
 def test_async_calls_behave_the_same():
     fake = FakeOpenAI(refuse=["gpt-6-luna"])
     asyncio.run(ai_models.chat_async(fake.async_client, **ASK))
-    assert fake.models == ["gpt-6-luna", "gpt-4.1-mini"]
+    assert fake.models == ["gpt-6-luna", "gpt-5.6-luna"]
+
+
+def test_the_backup_model_is_sent_no_temperature():
+    fake = FakeOpenAI(refuse=["gpt-6-luna"])
+    ai_models.chat(fake.client, **ASK)
+    assert "temperature" in fake.sent[0] and "temperature" not in fake.sent[1]
+    assert fake.sent[1]["reasoning_effort"] == "none"
 
 
 def test_a_retired_name_left_in_a_setting_does_not_stop_answers():
@@ -88,7 +96,7 @@ def test_a_retired_name_left_in_a_setting_does_not_stop_answers():
 
 
 def test_the_error_is_the_first_one_when_every_model_is_refused():
-    fake = FakeOpenAI(refuse=["gpt-6-luna", "gpt-4.1-mini"])
+    fake = FakeOpenAI(refuse=["gpt-6-luna", "gpt-5.6-luna"])
     with pytest.raises(openai.NotFoundError):
         ai_models.chat(fake.client, **ASK)
 

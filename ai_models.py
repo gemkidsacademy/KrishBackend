@@ -3,7 +3,7 @@
 Every text call goes through here, so the next model change is one line (or
 the Railway variable AI_TEXT_MODEL) instead of an edit to every call.
 
-gpt-4o-mini and gpt-4.1-mini are switched off by OpenAI on 14 January 2027:
+OpenAI's list of models it is switching off, and when:
 https://developers.openai.com/api/docs/deprecations
 """
 import os
@@ -14,9 +14,9 @@ import openai
 DEFAULT_MODEL = "gpt-6-luna"
 TEXT_MODEL = os.getenv("AI_TEXT_MODEL") or DEFAULT_MODEL
 
-# Last resort if OpenAI refuses the models above. Stops working on
-# 14 January 2027; remove it after that.
-BACKUP_MODEL = "gpt-4.1-mini"
+# Last resort if OpenAI refuses the models above. It is sent no temperature,
+# because OpenAI doesn't say that it accepts one and it must not be refused too.
+BACKUP_MODEL = "gpt-5.6-luna"
 
 # OpenAI refuses the model or its settings. Outages and rate limits are not
 # here: the OpenAI client already retries those.
@@ -30,7 +30,8 @@ def model_settings(model, temperature=None, effort="none"):
     older = model.startswith("gpt-4")
     if not older:
         settings["reasoning_effort"] = effort
-    if temperature is not None and (older or effort == "none"):
+    takes_temperature = model != BACKUP_MODEL and (older or effort == "none")
+    if temperature is not None and takes_temperature:
         settings["temperature"] = temperature
     return settings
 

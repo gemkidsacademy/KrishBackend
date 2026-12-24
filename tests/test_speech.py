@@ -29,7 +29,6 @@ def client(*transcripts):
             audio=mock.Mock(transcript=t, data=base64.b64encode(b"new").decode())))])
         for t in transcripts
     ]
-    fake.audio.speech.create.return_value.read.return_value = b"old"
     return fake
 
 
@@ -48,15 +47,12 @@ def test_a_reply_to_the_text_is_not_played():
 
 
 @pytest.mark.parametrize("problem", ["Sure, here you go!", "", RuntimeError()])
-def test_the_older_voice_is_used_if_the_new_one_fails(problem):
-    assert speech.read_aloud(google(403), client(problem, problem), TEXT) == b"old"
-
-
-def test_an_error_is_raised_once_neither_works():
-    fake = client(RuntimeError(), RuntimeError())
-    fake.audio.speech.create.side_effect = RuntimeError("shut down")
-    with pytest.raises(RuntimeError):
+def test_an_error_is_raised_once_neither_works(problem):
+    fake = client(problem, problem)
+    with pytest.raises(speech.SpeechError):
         speech.read_aloud(google(403), fake, TEXT)
+    assert fake.chat.completions.create.call_count == 2
+    fake.audio.speech.create.assert_not_called()
 
 
 def test_a_long_answer_cut_short_is_not_accepted():
