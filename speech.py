@@ -19,7 +19,9 @@ from google.auth.transport.requests import AuthorizedSession
 
 GOOGLE_API = "https://texttospeech.googleapis.com/v1"
 GOOGLE_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
-GOOGLE_VOICE = os.getenv("READ_ALOUD_VOICE") or "en-AU-Chirp3-HD-Aoede"
+# A female voice that Google offers in every accent below.
+GOOGLE_VOICE = os.getenv("READ_ALOUD_VOICE") or "Aoede"
+AUSTRALIAN, AMERICAN = "en-AU", "en-US"
 GOOGLE_MAX_BYTES = 4500  # Google refuses more than 5,000 at once
 
 SPEECH_MODEL = os.getenv("AI_SPEECH_MODEL") or "gpt-audio-1.5"
@@ -84,6 +86,17 @@ def _split(text, limit=GOOGLE_MAX_BYTES):
     return pieces
 
 
+def accent_for(time_zone):
+    """The accent for a centre, from its own time zone: American for centres in
+    America, Australian for the rest or if the centre isn't known."""
+    american = (time_zone or "").startswith(("America/", "US/", "Pacific/Honolulu"))
+    return AMERICAN if american else AUSTRALIAN
+
+
+def _voice_name(accent):
+    return f"{accent}-Chirp3-HD-{GOOGLE_VOICE}"
+
+
 def google_session(credentials):
     return AuthorizedSession(credentials.with_scopes(GOOGLE_SCOPES))
 
@@ -98,12 +111,12 @@ def _google_error(response):
         return f"HTTP {response.status_code}"
 
 
-def _google_speak(session, text):
+def _google_speak(session, text, accent):
     audio = b""
     for piece in _split(text):
         response = session.post(f"{GOOGLE_API}/text:synthesize", timeout=60, json={
             "input": {"text": piece},
-            "voice": {"languageCode": GOOGLE_VOICE[:5], "name": GOOGLE_VOICE},
+            "voice": {"languageCode": accent, "name": _voice_name(accent)},
             "audioConfig": {"audioEncoding": "MP3"},
         })
         if response.status_code != 200:
@@ -117,21 +130,22 @@ def _google_speak(session, text):
 def google_status(session):
     """Whether Google can read aloud now. Listing voices is free."""
     try:
-        response = session.get(
-            f"{GOOGLE_API}/voices", params={"languageCode": GOOGLE_VOICE[:5]}, timeout=20)
+        response = session.get(f"{GOOGLE_API}/voices", timeout=20)
         if response.status_code != 200:
             return {"ready": False, "problem": _google_error(response)}
         names = [voice["name"] for voice in response.json().get("voices", [])]
     except Exception as error:
         return {"ready": False, "problem": type(error).__name__}
-    if GOOGLE_VOICE not in names:
-        return {"ready": False, "problem": "voice not found", "voice": GOOGLE_VOICE}
-    return {"ready": True, "voice": GOOGLE_VOICE}
+    voices = [_voice_name(accent) for accent in (AUSTRALIAN, AMERICAN)]
+    missing = [voice for voice in voices if voice not in names]
+    if missing:
+        return {"ready": False, "problem": "voice not found", "voices": missing}
+    return {"ready": True, "voices": voices}
 
 
-def read_aloud(google, client, text):
+def read_aloud(google, client, text, accent=AUSTRALIAN):
     try:
-        return _google_speak(google, text)
+        return _google_speak(google, text, accent)
     except Exception as error:
         # A SpeechError is our own short text; other errors may quote the answer.
         reason = error if isinstance(error, SpeechError) else type(error).__name__

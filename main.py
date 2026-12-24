@@ -5845,6 +5845,21 @@ def strip_markdown(text: str) -> str:
 
     return text.strip()
 
+def conversation_time_zone(db: Session, conversation_id: int) -> Optional[str]:
+    """The time zone of the centre this chat belongs to. The main backend keeps
+    the centers table; reading aloud must still work without it."""
+    try:
+        return db.execute(text(
+            "SELECT c.time_zone FROM centers c "
+            "JOIN chatbot_conversations v ON v.center_code = c.center_code "
+            "WHERE v.id = :id"
+        ), {"id": conversation_id}).scalar()
+    except Exception as error:
+        db.rollback()
+        print(f"[SPEECH] Centre time zone not found ({type(error).__name__})")
+        return None
+
+
 @app.get("/api/read-aloud/status")
 def read_aloud_status():
     """Whether the Google voice is set up. False means OpenAI is reading."""
@@ -5881,7 +5896,10 @@ async def chatbot_audio(
 
     try:
 
-        audio_bytes = await run_in_threadpool(speech.read_aloud, google_speech, openai_client, text)
+        accent = speech.accent_for(conversation_time_zone(db, message.conversation_id))
+        audio_bytes = await run_in_threadpool(
+            speech.read_aloud, google_speech, openai_client, text, accent
+        )
 
         return StreamingResponse(
             BytesIO(audio_bytes),
