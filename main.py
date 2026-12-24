@@ -76,9 +76,11 @@ from auth import AuthMiddleware, issue_token
 from visitor_time import visitor_now
 from booklet_access import (
     booklets_for_request,
+    current_term_booklets,
     find_term_folders,
     match_chunks_to_booklets,
     names_a_term,
+    names_another_term,
 )
 from website_context import get_website_context, cache_info as website_cache_info
 
@@ -3982,12 +3984,11 @@ def set_cached_allowed_pdfs(student_id: str, data: dict):
 
 def get_allowed_pdfs_for_student(student_id: str, db: Session):
     """
-    Returns the list of PDFs a student is allowed to access
-    based on:
+    Returns the PDFs a student may open ("files") and the PDFs the chatbot
+    may explain to them ("answer_files"), based on:
         Class -> Year -> every Term
 
-    Students may open all of these. When they ask for a booklet without
-    naming a term, use booklets_for_request to pick the current term's.
+    "answer_files" has every term. "files" has only the current term.
 
     Returns:
         {
@@ -3998,7 +3999,8 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
             "files": [
                 {"id": "...", "name": "...", "mimeType": "...", "term": "term 4"},
                 ...
-            ]
+            ],
+            "answer_files": [...]
         }
     """
 
@@ -4192,7 +4194,8 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
         "class_name": student.class_name,
         "student_year": student.student_year,
         "current_term": current_term_record.term_name,
-        "files": pdf_files
+        "files": current_term_booklets(pdf_files, current_term),
+        "answer_files": pdf_files
     }
 
     # ------------------------------------------------
@@ -5661,18 +5664,19 @@ async def search_pdfs(
     print(f"        class_name DB   = {student.class_name}")
     print(f"        student_year DB = {student.student_year}")
     allowed_pdf_data = get_allowed_pdfs_for_student(real_student_id, db)
-    allowed_pdf_files = allowed_pdf_data.get("files", []) if allowed_pdf_data else []
+    # Every term may be explained, but only allowed_pdf_files may be opened.
+    allowed_pdf_files = allowed_pdf_data["files"] if allowed_pdf_data else []
+    answer_pdf_files = allowed_pdf_data["answer_files"] if allowed_pdf_data else []
     current_term = allowed_pdf_data["current_term"] if allowed_pdf_data else ""
 
     print("[DEBUG] Allowed PDFs for student:")
     for apdf in allowed_pdf_files:
         print(f"        allowed_pdf name = {apdf.get('name')}, id = {apdf.get('id')}")
     # ------------------ Step 1: Find this student's booklet chunks ------------------
-    # Answers and links may only use booklets that the viewer will open.
     # Keep one copy for the whole request, in case the index is rebuilt meanwhile.
     booklet_index, booklet_chunks = FAISS_INDEX, FAISS_METADATA
     allowed_chunks = match_chunks_to_booklets(
-        booklet_chunks, allowed_pdf_files, normalize_pdf_name
+        booklet_chunks, answer_pdf_files, normalize_pdf_name
     )
     print(f"[DEBUG] allowed_chunks count = {len(allowed_chunks)}")
 
@@ -5719,7 +5723,7 @@ async def search_pdfs(
         pdf_choice = resolve_pdf_selection(
             query=query,
             allowed_pdf_files=booklets_for_request(
-                term_source, allowed_pdf_files, current_term
+                term_source, answer_pdf_files, current_term
             )
         )
 
@@ -5818,7 +5822,7 @@ async def search_pdfs(
         print(f"[DEBUG] Extracted query_week = {query_week}")
 
         filtered_pdfs = []
-        # The term the student named, or the current term if they named none
+        # Nothing matches if the student named a term they may not open
         for pdf in booklets_for_request(query, allowed_pdf_files, current_term):
             name_lower = pdf.get("name", "").lower()
 
@@ -5862,6 +5866,12 @@ async def search_pdfs(
                 })
 
             answer_text = "Here are the PDFs you requested:"
+        elif names_another_term(query, current_term):
+            answer_text = (
+                f"You can only open booklets from {allowed_pdf_data['current_term']}, "
+                "the current term. If you have a question about another term's "
+                "work, ask me and I'll explain it here."
+            ) if allowed_pdf_data else "No PDFs found."
         else:
             answer_text = "No PDFs found."
             print("[DEBUG] No filtered PDFs found, returning 'No PDFs found.'")
@@ -5914,7 +5924,7 @@ async def search_pdfs(
         # ---------------------------------------------
         # Multiple PDF check
         # ---------------------------------------------
-        page_booklets = booklets_for_request(query, allowed_pdf_files, current_term)
+        page_booklets = booklets_for_request(query, answer_pdf_files, current_term)
 
         if selected_pdf is None and len(page_booklets) == 1:
             selected_pdf = page_booklets[0]
@@ -6603,8 +6613,15 @@ async def search_pdfs(
         top_pdf_name = top_doc.get("pdf_name")
         top_pdf_page = top_doc.get("page_number")
 
+        # The student's own booklet that this chunk was matched to
+        matched_pdf = top_doc["booklet"]
+        can_open = any(pdf["id"] == matched_pdf["id"] for pdf in allowed_pdf_files)
+
         # append PDF metadata to assistant answer
-        pdf_metadata = f"[PDF used: {top_pdf_name if top_pdf_name is not None else 'N/A'} (Page {top_pdf_page if top_pdf_page is not None else 'N/A'})]"
+        pdf_place = f"Page {top_pdf_page if top_pdf_page is not None else 'N/A'}"
+        if not can_open:
+            pdf_place = f"{matched_pdf['term'].title()}, {pdf_place}"
+        pdf_metadata = f"[PDF used: {top_pdf_name if top_pdf_name is not None else 'N/A'} ({pdf_place})]"
         answer_text = f"{answer_text}\n{pdf_metadata}"
         # --------------------------------------------------
         # Build frontend PDF link for Academy Answer
@@ -6613,15 +6630,12 @@ async def search_pdfs(
 
         print("\n================ PDF LINK BUILD DEBUG START ================")
 
-        # The student's own booklet that this chunk was matched to
-        matched_pdf = top_doc.get("booklet")
-
         # --------------------------------------------------
         # Build frontend URL
         # --------------------------------------------------
-        if matched_pdf:
+        top_pdf_file_id = matched_pdf.get("id")
 
-            top_pdf_file_id = matched_pdf.get("id")
+        if can_open:
 
             frontend_url = (
                 f"{FRONTEND_PUBLIC_BASE_URL}/pdf-viewer"
@@ -6641,7 +6655,7 @@ async def search_pdfs(
 
         else:
 
-            print("[WARNING] Unable to locate matching PDF.")
+            print("[DEBUG] No link: the booklet is not from the current term.")
         print("================ PDF LINK BUILD DEBUG END ================\n")
 
     # ------------------ Step 9: Prepare final results ------------------

@@ -1,9 +1,10 @@
 """Which booklets a student may use, and which ones they mean.
 
-Two rules, set by Gem on 24 Dec 2026:
-- A student may open, and get answers from, the booklets of every term of
-  their own class and year. Answers, links and the viewer all follow this, or
-  a student is given a link that the viewer then refuses.
+Rules, set by Gem on 24 Dec 2026:
+- Answers may explain from the booklets of every term of the student's own
+  class and year, and name the booklet they used.
+- A student may open only the current term's booklets. The viewer and every
+  link follow this, or a student is given a link that the viewer refuses.
 - When a student asks for a booklet without naming a term, they mean the
   current term's booklet.
 
@@ -63,12 +64,28 @@ def find_term_folders(list_subfolders, root_id, class_names, year, current_term)
     return fallback
 
 
+def _wanted_term(query, current_term):
+    """The number of the term a request names, or None if it names none."""
+    number = _term_number(query)
+    if number is None and re.search(r"\b(last|previous) term\b", query.lower()):
+        return (_term_number(current_term) or 0) - 1
+    return number
+
+
 def names_a_term(query):
     """True if the student said which term they mean."""
-    return bool(
-        _term_number(query)
-        or re.search(r"\b(last|previous) term\b", query.lower())
-    )
+    return _wanted_term(query, "") is not None
+
+
+def names_another_term(query, current_term):
+    """True if the student asked for a term other than the current one."""
+    return _wanted_term(query, current_term) not in (None, _term_number(current_term))
+
+
+def current_term_booklets(booklets, current_term):
+    """The booklets a student may open."""
+    current = current_term.strip().lower()
+    return [b for b in booklets if b["term"] == current]
 
 
 def booklets_for_request(query, booklets, current_term):
@@ -77,14 +94,9 @@ def booklets_for_request(query, booklets, current_term):
     Each booklet carries the "term" of the Drive folder it is in, so this does
     not depend on how the file is named.
     """
-    wanted = _term_number(query)
-    current = current_term.strip().lower()
-
-    if wanted is None and names_a_term(query):
-        wanted = (_term_number(current) or 0) - 1
-
+    wanted = _wanted_term(query, current_term)
     if wanted is None:
-        return [b for b in booklets if b["term"] == current]
+        return current_term_booklets(booklets, current_term)
     return [b for b in booklets if _term_number(b["term"]) == wanted]
 
 

@@ -6,8 +6,10 @@ import pytest
 
 from booklet_access import (
     booklets_for_request,
+    current_term_booklets,
     find_term_folders,
     match_chunks_to_booklets,
+    names_another_term,
 )
 
 MAIN = Path(__file__).resolve().parents[1] / "main.py"
@@ -88,6 +90,24 @@ def test_booklet_requests_mean_the_current_term_unless_one_is_named(query, wante
     assert [b["id"] for b in booklets_for_request(query, BOOKLETS, "Term 4")] == [wanted]
 
 
+def test_students_open_only_the_current_term():
+    opened = current_term_booklets(BOOKLETS, "Term 4")
+    assert [b["id"] for b in opened] == ["t4w1"]
+
+
+@pytest.mark.parametrize(
+    "query, another",
+    [
+        ("week 1 booklet", False),
+        ("term 4 week 1 booklet", False),
+        ("term 3 week 1 booklet", True),
+        ("last term's week 1 booklet", True),
+    ],
+)
+def test_spots_a_request_for_another_term(query, another):
+    assert names_another_term(query, "Term 4") is another
+
+
 def test_a_term_without_booklets_is_not_swapped_for_another():
     assert booklets_for_request("term 2 week 1", BOOKLETS, "Term 4") == []
     assert booklets_for_request("week 1", BOOKLETS, "Term 1") == []
@@ -150,3 +170,11 @@ def test_search_is_limited_to_the_students_booklets():
     source = search_source()
     assert "params=faiss.SearchParameters(sel=allowed_positions)" in source
     assert "for position, booklet in allowed_chunks.items():" in source
+
+
+def test_viewer_and_fetches_get_only_the_current_term():
+    source = MAIN.read_text(encoding="utf-8")
+    assert '"files": current_term_booklets(pdf_files, current_term),' in source
+    # Links are built only from "files"; every term is used only to explain.
+    assert "booklets_for_request(query, allowed_pdf_files, current_term):" in source
+    assert "if can_open:" in source
