@@ -169,6 +169,33 @@ def booklets_for_question(query, booklets, current_term):
     return found if found or overview else booklets
 
 
+def names_a_booklet(query, booklets):
+    """True if a question says which booklet it means, by term or week, or by a
+    class or year that the given booklets have."""
+    return bool(
+        names_a_term(query)
+        or _named_weeks(query)
+        or len(named_class_and_year(query, booklets)) < len(booklets)
+    )
+
+
+def booklets_for_page(query, booklets, current_term):
+    """The booklets "explain page 5 of the week 2 booklet" can mean."""
+    found = booklets_for_request(query, booklets, current_term)
+    weeks = _named_weeks(query)
+    return [b for b in found if weeks & _named_weeks(b["name"])] if weeks else found
+
+
+def wants_page_explained(query):
+    """True for "explain page 5 of the week 2 booklet", which isn't a fetch."""
+    text = query.lower()
+    return bool(
+        re.search(r"\b(page|pg|p\.)\s*\d+", text)
+        and re.search(r"\b(explain|summar\w+|describe|tell me about|what('s| is) on)\b", text)
+        and not re.search(r"\b(fetch|open|download|send|links?)\b", text)
+    )
+
+
 def booklet_overview(chunks_by_booklet, max_characters=40000):
     """Text that shows what each booklet covers: the start of all its pages.
 

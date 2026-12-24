@@ -13,14 +13,17 @@ from booklet_access import (
     all_term_booklets,
     asks_what_is_covered,
     booklet_overview,
+    booklets_for_page,
     booklets_for_question,
     booklets_for_request,
     current_term_booklets,
     find_term_folders,
     match_chunks_to_booklets,
+    names_a_booklet,
     names_another_term,
     teacher_booklets_for_question,
     teacher_booklets_for_request,
+    wants_page_explained,
 )
 
 MAIN = Path(__file__).resolve().parents[1] / "main.py"
@@ -388,3 +391,27 @@ def test_an_overview_shows_every_page_of_every_booklet():
     ], max_characters=4000)
     assert len(text) < 4100
     assert text.endswith("BOOKLET: Maths\nPage 1: Fractions\nPage 2: Angles")
+
+
+def test_a_page_question_that_names_the_booklet_is_explained():
+    query = "Explain page 5 of the Week 3 booklet"
+    assert wants_page_explained(query)
+    assert not wants_page_explained("open page 5 of the week 3 booklet")
+    assert not wants_page_explained("week 3 booklet")
+    found = [b["id"] for b in booklets_for_page(query, NAMED, "Term 4")]
+    assert found == ["t4w3English", "t4w3Maths"]
+    assert len(booklets_for_page("explain page 5", NAMED, "Term 4")) == 6
+
+
+def test_knows_when_a_page_question_names_another_booklet():
+    booklets = all_term_booklets(FOLDERS, FILES, "root")
+    assert names_a_booklet("explain page 5 of week 2", [])
+    assert names_a_booklet("explain page 5 of year 5 selective", booklets)
+    assert not names_a_booklet("explain page 6", booklets)
+
+
+def test_the_open_page_is_saved_between_messages():
+    # SQLAlchemy does not save a dict that was changed in place.
+    source = search_source()
+    assert "state = dict(conversation.conversation_state)" in source
+    assert "conversation.conversation_state = state\n" not in source

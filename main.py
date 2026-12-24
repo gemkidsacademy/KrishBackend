@@ -83,15 +83,18 @@ from booklet_access import (
     all_term_booklets,
     asks_what_is_covered,
     booklet_overview,
+    booklets_for_page,
     booklets_for_question,
     booklets_for_request,
     current_term_booklets,
     find_term_folders,
     match_chunks_to_booklets,
+    names_a_booklet,
     names_a_term,
     names_another_term,
     teacher_booklets_for_question,
     teacher_booklets_for_request,
+    wants_page_explained,
 )
 from website_context import get_website_context, cache_info as website_cache_info
 
@@ -5651,7 +5654,7 @@ def detect_query_intent(query: str, user_id: str, db: Session):
     # -----------------------------
     # PDF request
     # -----------------------------
-    if is_pdf_request(query, user_id=user_id, db=db):
+    if not wants_page_explained(query) and is_pdf_request(query, user_id=user_id, db=db):
         return "PDF_REQUEST"
 
     # -----------------------------
@@ -6165,7 +6168,8 @@ async def search_pdfs(
     )
     if conversation.conversation_state is None:
         conversation.conversation_state = {}
-    state = conversation.conversation_state
+    # A copy, because the database only saves a value that is a new object
+    state = dict(conversation.conversation_state)
 
     selected_pdf = state.get("selected_pdf")
     current_page = state.get("current_page")
@@ -6270,15 +6274,10 @@ async def search_pdfs(
         print("[STATE] Pending PDF selection detected.")
 
         # The term comes from this reply, else from the question it answers
-        term_source = query if names_a_term(query) else state["pending_query"]
-        if teacher:
-            choices = teacher_booklets_for_request(
-                f"{query} {state['pending_query']}", answer_pdf_files, current_term
-            )
-        else:
-            choices = booklets_for_request(
-                term_source, answer_pdf_files, current_term
-            )
+        find_choices = teacher_booklets_for_request if teacher else booklets_for_page
+        choices = find_choices(
+            f"{query} {state['pending_query']}", answer_pdf_files, current_term
+        )
         pdf_choice = resolve_pdf_selection(
             query=query,
             allowed_pdf_files=choices
@@ -6305,7 +6304,7 @@ async def search_pdfs(
             state.pop("current_page", None)
             state.pop("page_context", None)
 
-            conversation.conversation_state = state
+            conversation.conversation_state = dict(state)
             db.commit()
 
             print("AFTER PDF SELECTION SAVE:")
@@ -6326,7 +6325,7 @@ async def search_pdfs(
 
             state.clear()
 
-            conversation.conversation_state = state
+            conversation.conversation_state = dict(state)
             db.commit()
 
             # Continue treating this as a brand-new query
@@ -6355,7 +6354,10 @@ async def search_pdfs(
             "PAGE_FOLLOWUP"
         }
 
-        if query_intent not in page_related_intents:
+        # "Explain fractions from term 3" is a new question, not about this page
+        if query_intent not in page_related_intents or (
+            query_intent == "PAGE_FOLLOWUP" and names_a_term(query)
+        ):
 
             print("[STATE] Leaving page tutoring mode.")
 
@@ -6363,7 +6365,7 @@ async def search_pdfs(
             state.pop("current_page", None)
             state.pop("selected_pdf", None)
 
-            conversation.conversation_state = state
+            conversation.conversation_state = dict(state)
             db.commit()
 
             page_context = None
@@ -6524,9 +6526,17 @@ async def search_pdfs(
                 query, answer_pdf_files, current_term
             )
         else:
-            page_booklets = booklets_for_request(
+            page_booklets = booklets_for_page(
                 query, answer_pdf_files, current_term
             )
+
+        # Another booklet is named than the one that was open
+        if (
+            selected_pdf is not None
+            and names_a_booklet(query, answer_pdf_files if teacher else [])
+            and selected_pdf["id"] not in {pdf["id"] for pdf in page_booklets}
+        ):
+            selected_pdf = None
 
         if selected_pdf is None and len(page_booklets) == 1:
             selected_pdf = page_booklets[0]
@@ -6550,7 +6560,7 @@ async def search_pdfs(
             state["pending_query"] = query
             state["pending_page"] = page_number
 
-            conversation.conversation_state = state
+            conversation.conversation_state = dict(state)
             db.commit()
 
             pdf_names = "\n".join(
@@ -6643,7 +6653,7 @@ async def search_pdfs(
         state["current_page"] = page_number
         state["page_context"] = page_context
 
-        conversation.conversation_state = state
+        conversation.conversation_state = dict(state)
         db.commit()
 
         print("[DEBUG] Page tutoring session loaded.")
