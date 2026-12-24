@@ -120,6 +120,104 @@ def access_has_ended(access, now):
     return access.status == "approved" and now >= access.expires_at
 
 
+def _named_weeks(text):
+    """Week numbers in a question or a file name: "Weeks 1 and 2", "(T3, W1)"."""
+    weeks = set()
+    for first, second in re.findall(
+        r"(?:\bweeks?|\bwk|(?<![a-z])w)[\s_-]*(\d+)(?:\s*(?:,|&|and)\s*(\d+)\b)?",
+        (text or "").lower(),
+    ):
+        weeks.update(int(number) for number in (first, second) if number)
+    return weeks
+
+
+def asks_what_is_covered(query):
+    """True for "what topics are covered in term 3 week 1?" and the like.
+
+    These are answered from the whole booklet. No single page looks like the
+    question, so a search for similar text finds the wrong booklet.
+    """
+    text = query.lower()
+    if not (names_a_term(query) or _named_weeks(query)):
+        return False
+    if re.search(r"\b(fetch|open|download|send|links?|pdfs?|pages?|questions?)\b", text):
+        return False
+    return bool(re.search(
+        r"\b(topics?|cover(s|ed|ing)?|contents?|overview|summar\w+|syllabus"
+        r"|learn(s|t|ed|ing)?|taught"
+        r"|about (the )?(term|week|booklet))\b",
+        text,
+    ))
+
+
+def booklets_for_question(query, booklets, current_term):
+    """The booklets to answer a question from.
+
+    All of them, unless the question names a term, or asks what a week covers.
+    A week without a term means the current term, as it does for requests. When
+    no booklet fits, a "what is covered" question gets none, so that another
+    week is never described instead. Other questions then get all of them.
+    """
+    overview = asks_what_is_covered(query)
+    if not overview and not names_a_term(query):
+        return booklets
+
+    found = booklets_for_request(query, booklets, current_term)
+    weeks = _named_weeks(query)
+    if weeks:
+        found = [b for b in found if weeks & _named_weeks(b["name"])]
+    return found if found or overview else booklets
+
+
+def names_a_booklet(query, booklets):
+    """True if a question says which booklet it means, by term or week, or by a
+    class or year that the given booklets have."""
+    return bool(
+        names_a_term(query)
+        or _named_weeks(query)
+        or len(named_class_and_year(query, booklets)) < len(booklets)
+    )
+
+
+def booklets_for_page(query, booklets, current_term):
+    """The booklets "explain page 5 of the week 2 booklet" can mean."""
+    found = booklets_for_request(query, booklets, current_term)
+    weeks = _named_weeks(query)
+    return [b for b in found if weeks & _named_weeks(b["name"])] if weeks else found
+
+
+def wants_page_explained(query):
+    """True for "explain page 5 of the week 2 booklet", which isn't a fetch."""
+    text = query.lower()
+    return bool(
+        re.search(r"\b(page|pg|p\.)\s*\d+", text)
+        and re.search(r"\b(explain|summar\w+|describe|tell me about|what('s| is) on)\b", text)
+        and not re.search(r"\b(fetch|open|download|send|links?)\b", text)
+    )
+
+
+def booklet_overview(chunks_by_booklet, max_characters=40000):
+    """Text that shows what each booklet covers: the start of all its pages.
+
+    chunks_by_booklet is [(name, chunks)]. The space is shared equally, so one
+    long booklet can't push out the others.
+    """
+    parts = []
+    for name, chunks in chunks_by_booklet:
+        pages = {}
+        for chunk in sorted(
+            chunks, key=lambda c: (c.get("page_number") or 0, c.get("chunk_index") or 0)
+        ):
+            pages.setdefault(chunk.get("page_number"), chunk.get("chunk_text") or "")
+        space = max_characters // len(chunks_by_booklet)
+        per_page = max(200, space // max(len(pages), 1))
+        text = "\n".join(
+            f"Page {number}: {page[:per_page]}" for number, page in pages.items()
+        )
+        parts.append(f"BOOKLET: {name}\n{text[:space]}")
+    return "\n\n".join(parts)
+
+
 def all_term_booklets(folders, files, root_id):
     """Every booklet at root -> class -> year -> term, for teachers.
 
@@ -182,10 +280,9 @@ def named_class_and_year(query, booklets):
 
 def teacher_booklets_for_question(query, booklets, current_term):
     """The booklets to answer a teacher from: all, unless they narrow it."""
-    booklets = named_class_and_year(query, booklets)
-    if names_a_term(query):
-        booklets = booklets_for_request(query, booklets, current_term)
-    return booklets
+    return booklets_for_question(
+        query, named_class_and_year(query, booklets), current_term
+    )
 
 
 def teacher_booklets_for_request(query, booklets, current_term):
