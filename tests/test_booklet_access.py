@@ -5,11 +5,14 @@ from pathlib import Path
 import pytest
 
 from booklet_access import (
+    all_term_booklets,
     booklets_for_request,
     current_term_booklets,
     find_term_folders,
     match_chunks_to_booklets,
     names_another_term,
+    teacher_booklets_for_question,
+    teacher_booklets_for_request,
 )
 
 MAIN = Path(__file__).resolve().parents[1] / "main.py"
@@ -178,3 +181,72 @@ def test_viewer_and_fetches_get_only_the_current_term():
     # Links are built only from "files"; every term is used only to explain.
     assert "booklets_for_request(query, allowed_pdf_files, current_term):" in source
     assert "if can_open:" in source
+
+
+FOLDERS = [
+    {"id": "root", "name": "Booklets"},
+    {"id": "f", "name": "Foundational", "parents": ["root"]},
+    {"id": "s", "name": "Selective", "parents": ["root"]},
+    {"id": "sw", "name": "Selective Writing", "parents": ["root"]},
+    {"id": "f1", "name": "Year 1", "parents": ["f"]},
+    {"id": "s5", "name": "Year 5", "parents": ["s"]},
+    {"id": "sw5", "name": "Year 5", "parents": ["sw"]},
+    {"id": "f1t3", "name": "Term 3", "parents": ["f1"]},
+    {"id": "f1t4", "name": "Term 4", "parents": ["f1"]},
+    {"id": "f1x", "name": "Teacher answers", "parents": ["f1"]},
+    {"id": "s5t4", "name": "Term 4", "parents": ["s5"]},
+    {"id": "sw5t4", "name": "Term 4", "parents": ["sw5"]},
+    {"id": "other", "name": "Term 4"},
+]
+FILES = [
+    {"id": f"{folder}w{week}", "name": f"Week {week}.pdf", "parents": [folder]}
+    for folder in ("f1t3", "f1t4", "f1x", "s5t4", "sw5t4", "other")
+    for week in (1, 2)
+] + [{"id": "loose", "name": "Week 1.pdf"}]
+
+
+def teacher_ids(query, pick=teacher_booklets_for_request):
+    booklets = all_term_booklets(FOLDERS, FILES, "root")
+    return {b["id"] for b in pick(query, booklets, "Term 4")}
+
+
+def test_teachers_get_every_class_year_and_term_folder_only():
+    booklets = all_term_booklets(FOLDERS, FILES, "root")
+    assert {b["id"][:-2] for b in booklets} == {"f1t3", "f1t4", "s5t4", "sw5t4"}
+    assert booklets[0]["label"] == "Foundational, Year 1, Term 3: Week 1.pdf"
+
+
+@pytest.mark.parametrize(
+    "query, wanted",
+    [
+        ("week 1 booklet", {"f1t4w1", "s5t4w1", "sw5t4w1"}),
+        ("year 1 week 1 booklet", {"f1t4w1"}),
+        ("yr 1 term 3 week 2 booklet", {"f1t3w2"}),
+        ("selective week 1 booklet", {"s5t4w1"}),
+        ("selective writing year 5 week 1 booklet", {"sw5t4w1"}),
+        ("year 9 week 1 booklet", set()),
+    ],
+)
+def test_teacher_requests_use_the_class_year_and_term_they_name(query, wanted):
+    assert teacher_ids(query) == wanted
+
+
+def test_teacher_questions_use_everything_unless_narrowed():
+    everything = teacher_ids("explain fractions", teacher_booklets_for_question)
+    assert len(everything) == 8
+    narrowed = teacher_ids("explain fractions for year 1", teacher_booklets_for_question)
+    assert narrowed == {"f1t3w1", "f1t3w2", "f1t4w1", "f1t4w2"}
+
+
+def test_teacher_access_needs_a_signed_teacher_login():
+    source = MAIN.read_text(encoding="utf-8")
+    functions = {
+        node.name: ast.get_source_segment(source, node)
+        for node in ast.parse(source).body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    check = functions["get_logged_in_teacher"]
+    assert 'getattr(request.state, "auth", None)' in check
+    assert 'claims.get("kind") != "teacher"' in check
+    for name in ("student_pdf_page", "student_pdf_search", "student_pdf_meta", "student_pdf"):
+        assert "get_openable_booklets(request, student_id, db)" in functions[name]
