@@ -73,7 +73,8 @@ import numpy as np
 # FastAPI responses & middleware
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from auth import AuthMiddleware, issue_token
+from auth import AuthMiddleware, issue_token, request_claims
+import service_health
 from visitor_time import visitor_now
 from booklet_access import (
     ACCESS_DAYS,
@@ -271,6 +272,17 @@ gcs_bucket_name = "krishchatbot"
 gcs_bucket = gcs_client.bucket(gcs_bucket_name)
 
 print(f"✅ Initialized GCS client for bucket: {gcs_bucket_name}")
+
+
+@app.get("/health-report")
+def health_report(request: Request):
+    """For the main backend's health dashboard. It signs its request with the
+    AUTH_TOKEN_SECRET both backends share; no person's login is accepted."""
+    claims = request_claims(request) or {}
+    if (claims.get("kind"), claims.get("sub")) != ("service", "health-dashboard"):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    return service_health.backend_report(openai_client, gcs_client, gcs_bucket_name)
+
 
 #---------------- database connectivity 
 DATABASE_URL = os.environ.get("DATABASE_URL") or (
