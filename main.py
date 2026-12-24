@@ -146,6 +146,7 @@ user_vectorstores_initialized = {}
 
 MODEL_COST = {
     "gpt-6-luna": {"input": 0.0001, "output": 0.0005},
+    "gpt-5.6-luna": {"input": 0.0002, "output": 0.0012},
     "gpt-4o-mini": {"input": 0.0015, "output": 0.002},  # USD per 1k tokens
     "gpt-4.1-mini": {"input": 0.0004, "output": 0.0016},
     "text-embedding-3-small": {"input": 0.0004, "output": 0},
@@ -7161,6 +7162,10 @@ async def search_pdfs(
             "gpt-6-luna": {
                 "input": 0.10 / 1_000_000,
                 "output": 0.50 / 1_000_000,
+            },
+            "gpt-5.6-luna": {
+                "input": 0.20 / 1_000_000,
+                "output": 1.20 / 1_000_000,
             },
             "gpt-4.1-mini": {
                 "input": 0.40 / 1_000_000,

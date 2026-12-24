@@ -5,10 +5,10 @@ Google reads it: its first 1 million characters each month are free
 Text-to-Speech API turned on in the Google Cloud project that holds the
 booklets. If Google can't, OpenAI does it.
 
-OpenAI switches off gpt-4o-mini-tts and its other plain text to speech models
-on 6 January 2027 (https://developers.openai.com/api/docs/deprecations). Its
-replacement is a chat model that speaks. It can answer the text instead of
-reading it, so what it said is compared with what it was given.
+OpenAI's voice is a chat model that speaks, because its plain text to speech
+models are switched off on 6 January 2027
+(https://developers.openai.com/api/docs/deprecations). It can answer the text
+instead of reading it, so what it said is compared with what it was given.
 """
 import base64
 import os
@@ -25,7 +25,6 @@ AUSTRALIAN, AMERICAN = "en-AU", "en-US"
 GOOGLE_MAX_BYTES = 4500  # Google refuses more than 5,000 at once
 
 SPEECH_MODEL = os.getenv("AI_SPEECH_MODEL") or "gpt-audio-1.5"
-OLD_SPEECH_MODEL = "gpt-4o-mini-tts"  # stops working on 6 January 2027
 VOICE = "alloy"
 ATTEMPTS = 2
 MIN_MATCH = 0.7  # numbers and symbols are often written differently
@@ -155,6 +154,4 @@ def read_aloud(google, client, text, accent=AUSTRALIAN):
             return _speak(client, text)
         except Exception as error:
             print(f"[SPEECH] {SPEECH_MODEL} attempt {attempt + 1} failed ({type(error).__name__})")
-    return client.audio.speech.create(
-        model=OLD_SPEECH_MODEL, voice=VOICE, input=text
-    ).read()
+    raise SpeechError("neither Google nor OpenAI could read the answer aloud")
