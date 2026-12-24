@@ -2028,6 +2028,7 @@ def verify_otp(
 
         return {
             "message": "OTP verified successfully",
+            "access_token": issue_token("admin", admin.username, admin.role, admin.center_code),
             "user": admin_info,
         }
 
@@ -2056,6 +2057,7 @@ def verify_otp(
 
     return {
         "message": "OTP verified successfully",
+        "access_token": issue_token("student", student.student_id, "STUDENT", student.center_code),
         "user": student_info,
     }
 def teacher_user_info(teacher):
@@ -4358,7 +4360,9 @@ def get_booklets_for_teacher(teacher, db: Session):
 def get_openable_booklets(request: Request, student_id: str, db: Session):
     """What the person opening a booklet may open: the viewer's one check."""
     teacher = get_logged_in_teacher(request, db)
-    if teacher:
+    # A link made for a student stays a student's link, also in a browser that
+    # still holds a teacher's login.
+    if teacher and student_id == teacher.username:
         return get_booklets_for_teacher(teacher, db)
     return get_allowed_pdfs_for_student(student_id=student_id, db=db)
 
@@ -5765,6 +5769,9 @@ async def search_pdfs(
         #    "links": []
        # }])
     teacher = get_logged_in_teacher(request, db)
+    if teacher and user_id != teacher.full_name:
+        # The browser still holds a teacher's login, but someone else is chatting
+        teacher = None
 
     if teacher:
         # Teachers have no student record, so fill in what the chat needs

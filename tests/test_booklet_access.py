@@ -251,3 +251,34 @@ def test_teacher_access_needs_a_signed_teacher_login():
     assert "get_logged_in_teacher(request, db)" in functions["teacher_session"]
     for name in ("student_pdf_page", "student_pdf_search", "student_pdf_meta", "student_pdf"):
         assert "get_openable_booklets(request, student_id, db)" in functions[name]
+
+
+def test_every_login_replaces_the_last_ones_token():
+    # The website keeps the old token when a login returns none, so a student
+    # who used an email code after a teacher was given the teacher's booklets.
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    logins = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            isinstance(d, ast.Call) and d.args
+            and getattr(d.args[0], "value", None)
+            in {"/verify-otp", "/login", "/login-GemKidsAcademyChatbot"}
+            for d in node.decorator_list
+        )
+    ]
+    assert len(logins) == 3
+    for login in logins:
+        replies = [
+            {key.value for key in node.value.keys if isinstance(key, ast.Constant)}
+            for node in ast.walk(login)
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict)
+        ]
+        assert replies
+        assert all("access_token" in reply for reply in replies), login.name
+
+
+def test_a_teacher_login_counts_only_for_the_teacher():
+    source = MAIN.read_text(encoding="utf-8")
+    assert "if teacher and student_id == teacher.username:" in source
+    assert "if teacher and user_id != teacher.full_name:" in search_source()
