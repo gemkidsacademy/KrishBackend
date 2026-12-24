@@ -145,6 +145,11 @@ def _token_from_scope(scope) -> Optional[str]:
     return None
 
 
+def request_claims(request) -> Optional[dict]:
+    """The login claims a request carries, or None without a valid login."""
+    return decode_token(_token_from_scope(request.scope))
+
+
 def is_public(path: str) -> bool:
     if path in PUBLIC_PATHS:
         return True
