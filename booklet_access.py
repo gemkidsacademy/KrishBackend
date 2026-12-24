@@ -1,11 +1,14 @@
 """Which booklets a student may use, and which ones they mean.
 
-Two rules, set by Gem on 24 Dec 2026:
-- A student may open, and get answers from, the booklets of every term of
-  their own class and year. Answers, links and the viewer all follow this, or
-  a student is given a link that the viewer then refuses.
+Rules, set by Gem on 24 Dec 2026:
+- Answers may explain from the booklets of every term of the student's own
+  class and year, and name the booklet they used.
+- A student may open only the current term's booklets. The viewer and every
+  link follow this, or a student is given a link that the viewer refuses.
 - When a student asks for a booklet without naming a term, they mean the
   current term's booklet.
+- Teachers may open every class, year and term. The current-term default for
+  requests is the same for them.
 
 No third-party imports, so the tests run without the rest of the app.
 """
@@ -63,12 +66,28 @@ def find_term_folders(list_subfolders, root_id, class_names, year, current_term)
     return fallback
 
 
+def _wanted_term(query, current_term):
+    """The number of the term a request names, or None if it names none."""
+    number = _term_number(query)
+    if number is None and re.search(r"\b(last|previous) term\b", query.lower()):
+        return (_term_number(current_term) or 0) - 1
+    return number
+
+
 def names_a_term(query):
     """True if the student said which term they mean."""
-    return bool(
-        _term_number(query)
-        or re.search(r"\b(last|previous) term\b", query.lower())
-    )
+    return _wanted_term(query, "") is not None
+
+
+def names_another_term(query, current_term):
+    """True if the student asked for a term other than the current one."""
+    return _wanted_term(query, current_term) not in (None, _term_number(current_term))
+
+
+def current_term_booklets(booklets, current_term):
+    """The booklets a student may open."""
+    current = current_term.strip().lower()
+    return [b for b in booklets if b["term"] == current]
 
 
 def booklets_for_request(query, booklets, current_term):
@@ -77,15 +96,94 @@ def booklets_for_request(query, booklets, current_term):
     Each booklet carries the "term" of the Drive folder it is in, so this does
     not depend on how the file is named.
     """
-    wanted = _term_number(query)
-    current = current_term.strip().lower()
-
-    if wanted is None and names_a_term(query):
-        wanted = (_term_number(current) or 0) - 1
-
+    wanted = _wanted_term(query, current_term)
     if wanted is None:
-        return [b for b in booklets if b["term"] == current]
+        return current_term_booklets(booklets, current_term)
     return [b for b in booklets if _term_number(b["term"]) == wanted]
+
+
+def all_term_booklets(folders, files, root_id):
+    """Every booklet at root -> class -> year -> term, for teachers.
+
+    folders and files are flat lists from Drive with "id", "name" and
+    "parents", so that all of them can be read in a few calls instead of one
+    call for each folder. Anything outside a "Term N" folder is left out.
+    """
+    by_id = {folder["id"]: folder for folder in folders}
+
+    def parent(item):
+        ids = item.get("parents") or []
+        return by_id.get(ids[0]) if ids else None
+
+    booklets = []
+    for pdf in files:
+        term = parent(pdf)
+        year = parent(term) if term else None
+        class_folder = parent(year) if year else None
+        if not class_folder or root_id not in (class_folder.get("parents") or []):
+            continue
+
+        term_name = term["name"].strip().lower()
+        if not re.fullmatch(r"term\s*\d+", term_name):
+            continue
+
+        place = [f["name"].strip() for f in (class_folder, year, term)]
+        booklets.append({
+            "id": pdf["id"],
+            "name": pdf["name"],
+            "class": place[0].lower(),
+            "year": place[1].lower(),
+            "term": term_name,
+            "label": f"{', '.join(place)}: {pdf['name']}",
+        })
+    return booklets
+
+
+def named_class_and_year(query, booklets):
+    """Keep the booklets of the class and year a teacher names, if any."""
+    text = query.lower()
+
+    def names(values):
+        found = {v for v in values if re.search(rf"\b{re.escape(v)}\b", text)}
+        # "Selective Writing" also contains "Selective"; keep the longer name
+        return {v for v in found if not any(v != o and v in o for o in found)}
+
+    classes = names({b["class"] for b in booklets})
+    if classes:
+        booklets = [b for b in booklets if b["class"] in classes]
+
+    number = re.search(r"\b(?:year|yr|y)\s*(\d+)\b", text)
+    if number:
+        return [
+            b for b in booklets
+            if re.fullmatch(rf"year\s*{number.group(1)}", b["year"])
+        ]
+    years = names({b["year"] for b in booklets})
+    return [b for b in booklets if b["year"] in years] if years else booklets
+
+
+def teacher_booklets_for_question(query, booklets, current_term):
+    """The booklets to answer a teacher from: all, unless they narrow it."""
+    booklets = named_class_and_year(query, booklets)
+    if names_a_term(query):
+        booklets = booklets_for_request(query, booklets, current_term)
+    return booklets
+
+
+def teacher_booklets_for_request(query, booklets, current_term):
+    """The booklets a teacher asks for, by class, year, term and week."""
+    booklets = booklets_for_request(
+        query, named_class_and_year(query, booklets), current_term
+    )
+    week = re.search(r"\bweek\s*(\d+)", query.lower())
+    if week:
+        booklets = [
+            b for b in booklets
+            if week.group(1) in re.findall(
+                r"(?:week|w)\s*[_-]*\s*(\d+)", b["name"].lower()
+            )
+        ]
+    return booklets
 
 
 def _file_id(url):

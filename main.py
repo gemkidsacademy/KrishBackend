@@ -40,7 +40,7 @@ ALLOWED_PDFS_CACHE_TTL_SECONDS = 60 * 5
 
 
 # FastAPI & Pydantic
-from fastapi import FastAPI, Response, Depends, HTTPException, Query, Path, Body, UploadFile, File
+from fastapi import FastAPI, Request, Response, Depends, HTTPException, Query, Path, Body, UploadFile, File
 from pydantic import BaseModel, EmailStr
 from passlib.hash import pbkdf2_sha256
 
@@ -75,10 +75,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from auth import AuthMiddleware, issue_token
 from visitor_time import visitor_now
 from booklet_access import (
+    all_term_booklets,
     booklets_for_request,
+    current_term_booklets,
     find_term_folders,
     match_chunks_to_booklets,
     names_a_term,
+    names_another_term,
+    teacher_booklets_for_question,
+    teacher_booklets_for_request,
 )
 from website_context import get_website_context, cache_info as website_cache_info
 
@@ -467,6 +472,20 @@ class AdminUser(Base):
         DateTime,
         default=datetime.utcnow
     )
+
+class CenterTeacher(Base):
+    """Teachers, as managed on the exam site (gamified_quiz_backend)."""
+    __tablename__ = "center_teachers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String, unique=True, nullable=False)
+    password = Column(String, nullable=False)
+    full_name = Column(String, nullable=False)
+    center_code = Column(String, nullable=False)
+    email = Column(String, nullable=True)
+    phone_number = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
 
 class Student(Base):
 
@@ -2039,6 +2058,33 @@ def verify_otp(
         "message": "OTP verified successfully",
         "user": student_info,
     }
+def teacher_user_info(teacher):
+    return {
+        "id": teacher.id,
+        "name": teacher.full_name,
+        "username": teacher.username,
+        "role": "TEACHER",
+        "email": teacher.email,
+        "class_name": "Teacher",
+        "center_code": teacher.center_code,
+    }
+
+
+@app.get("/teacher-session")
+def teacher_session(request: Request, db: Session = Depends(get_db)):
+    """Who a portal login token belongs to, for one-click chatbot login.
+
+    The portal and the chatbot sign their tokens the same way (see auth.py),
+    so a teacher signed in on the portal needs no second password.
+    """
+    teacher = get_logged_in_teacher(request, db)
+    if not teacher:
+        raise HTTPException(status_code=401, detail="Please log in")
+
+    user_contexts[teacher.full_name] = []
+    return {"user": teacher_user_info(teacher)}
+
+
 @app.post("/login-GemKidsAcademyChatbot")
 def login(
     data: LoginRequestChatbot,
@@ -2093,6 +2139,36 @@ def login(
             "message": "Login successful",
             "access_token": issue_token("admin", admin.username, admin.role, admin.center_code),
             "user": admin_info,
+        }
+
+    # --------------------------------------------------
+    # Check Teachers
+    # --------------------------------------------------
+    teacher = (
+        db.query(CenterTeacher)
+        .filter(CenterTeacher.username == student_id)
+        .first()
+    )
+
+    if teacher:
+
+        if teacher.password != password:
+            print(f"[WARNING] Invalid password for teacher {student_id}")
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid ID or password"
+            )
+
+        print(f"[INFO] Teacher '{teacher.full_name}' logged in")
+
+        user_contexts[teacher.full_name] = []
+
+        return {
+            "message": "Login successful",
+            "access_token": issue_token(
+                "teacher", teacher.username, "CENTER_TEACHER", teacher.center_code
+            ),
+            "user": teacher_user_info(teacher),
         }
 
     # --------------------------------------------------
@@ -3982,12 +4058,11 @@ def set_cached_allowed_pdfs(student_id: str, data: dict):
 
 def get_allowed_pdfs_for_student(student_id: str, db: Session):
     """
-    Returns the list of PDFs a student is allowed to access
-    based on:
+    Returns the PDFs a student may open ("files") and the PDFs the chatbot
+    may explain to them ("answer_files"), based on:
         Class -> Year -> every Term
 
-    Students may open all of these. When they ask for a booklet without
-    naming a term, use booklets_for_request to pick the current term's.
+    "answer_files" has every term. "files" has only the current term.
 
     Returns:
         {
@@ -3998,7 +4073,8 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
             "files": [
                 {"id": "...", "name": "...", "mimeType": "...", "term": "term 4"},
                 ...
-            ]
+            ],
+            "answer_files": [...]
         }
     """
 
@@ -4192,7 +4268,8 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
         "class_name": student.class_name,
         "student_year": student.student_year,
         "current_term": current_term_record.term_name,
-        "files": pdf_files
+        "files": current_term_booklets(pdf_files, current_term),
+        "answer_files": pdf_files
     }
 
     # ------------------------------------------------
@@ -4203,6 +4280,103 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
 
     print("========== GET ALLOWED PDFS END ==========\n")
     return result
+
+TEACHER_BOOKLETS_CACHE = TTLCache(maxsize=1, ttl=ALLOWED_PDFS_CACHE_TTL_SECONDS)
+# More matches than this and a teacher is asked for the class and year
+MAX_TEACHER_BOOKLETS = 12
+TOO_MANY_BOOKLETS_MESSAGE = (
+    "That matches a lot of booklets. Please add the class, year and week, "
+    "such as \"Year 3 Selective Term 2 Week 1 booklet\"."
+)
+
+
+def get_logged_in_teacher(request: Request, db: Session):
+    """The teacher making this request, or None.
+
+    Teachers may open every booklet, so only the signed login token counts,
+    never a name or id in the address. The teacher must still be on the list.
+    """
+    claims = getattr(request.state, "auth", None) or {}
+    if claims.get("kind") != "teacher":
+        return None
+    return (
+        db.query(CenterTeacher)
+        .filter(CenterTeacher.username == claims["sub"])
+        .first()
+    )
+
+
+def list_drive_items(mime_type: str):
+    """Every Drive item of one type, 1000 per call."""
+    items = []
+    page_token = None
+    while True:
+        response = drive_service.files().list(
+            q=f"mimeType='{mime_type}' and trashed=false",
+            spaces="drive",
+            fields="nextPageToken, files(id, name, parents)",
+            orderBy="name_natural",
+            pageSize=1000,
+            pageToken=page_token
+        ).execute()
+        items.extend(response.get("files", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            return items
+
+
+def get_booklets_for_teacher(teacher, db: Session):
+    """Every class, year and term, in the same shape as for a student."""
+    booklets = TEACHER_BOOKLETS_CACHE.get("all")
+    if booklets is None:
+        try:
+            booklets = all_term_booklets(
+                list_drive_items("application/vnd.google-apps.folder"),
+                list_drive_items("application/pdf"),
+                DEMO_FOLDER_ID
+            )
+        except HttpError as e:
+            print(f"ERROR: Failed to list booklets for a teacher: {e}")
+            return None
+        TEACHER_BOOKLETS_CACHE["all"] = booklets
+
+    term = (
+        db.query(CurrentTerm)
+        .filter(
+            CurrentTerm.center_code == teacher.center_code,
+            CurrentTerm.is_active == True
+        )
+        .first()
+    )
+    return {
+        "current_term": term.term_name if term else "",
+        "files": booklets,
+        "answer_files": booklets
+    }
+
+
+def get_openable_booklets(request: Request, student_id: str, db: Session):
+    """What the person opening a booklet may open: the viewer's one check."""
+    teacher = get_logged_in_teacher(request, db)
+    if teacher:
+        return get_booklets_for_teacher(teacher, db)
+    return get_allowed_pdfs_for_student(student_id=student_id, db=db)
+
+
+def booklet_viewer_base_url(request: Request) -> str:
+    """The chatbot address the person is signed in on.
+
+    The login is saved per address, so a teacher signed in on the .com site
+    needs links to that site.
+    """
+    origin = request.headers.get("origin", "")
+    if origin in {
+        "https://chatbot.gemkidsacademy.com.au",
+        "https://chatbot.gemkidsacademy.com",
+    }:
+        return origin
+    return FRONTEND_PUBLIC_BASE_URL
+
 
 @app.get("/debug/student-allowed-pdfs")
 def debug_student_allowed_pdfs(
@@ -4291,6 +4465,7 @@ def set_cached_pdf_bytes(file_id: str, pdf_bytes: bytes):
 
 @app.get("/student-pdf-page")
 async def student_pdf_page(
+    request: Request,
     student_id: str,
     file_id: str,
     page: int = 1,
@@ -4301,7 +4476,7 @@ async def student_pdf_page(
     print(f"file_id    = {file_id}")
     print(f"page       = {page}")
 
-    allowed_data = get_allowed_pdfs_for_student(student_id=student_id, db=db)
+    allowed_data = get_openable_booklets(request, student_id, db)
 
     if not allowed_data:
         raise HTTPException(
@@ -4343,8 +4518,8 @@ async def student_pdf_page(
 
         if pdf_bytes is None:
             print(f"[PDF CACHE MISS] Downloading file {file_id} from Drive for page render")
-            request = drive_service.files().get_media(fileId=file_id)
-            pdf_bytes = request.execute()
+            media_request = drive_service.files().get_media(fileId=file_id)
+            pdf_bytes = media_request.execute()
             set_cached_pdf_bytes(file_id, pdf_bytes)
         else:
             print(f"[PDF CACHE HIT] Using cached PDF for page render: {file_id}")
@@ -4388,6 +4563,7 @@ async def student_pdf_page(
 
 @app.get("/student-pdf-search")
 async def student_pdf_search(
+    request: Request,
     student_id: str,
     file_id: str,
     query: str,
@@ -4417,7 +4593,7 @@ async def student_pdf_search(
         # --------------------------------------------------
         # Step 2: Check student access to this PDF
         # --------------------------------------------------
-        allowed_data = get_allowed_pdfs_for_student(student_id=student_id, db=db)
+        allowed_data = get_openable_booklets(request, student_id, db)
 
         if not allowed_data:
             print("[ERROR] No allowed PDFs found for this student.")
@@ -4445,8 +4621,8 @@ async def student_pdf_search(
 
         if pdf_bytes is None:
             print(f"[PDF CACHE MISS] Downloading file {file_id} from Drive for PDF search")
-            request = drive_service.files().get_media(fileId=file_id)
-            pdf_bytes = request.execute()
+            media_request = drive_service.files().get_media(fileId=file_id)
+            pdf_bytes = media_request.execute()
             set_cached_pdf_bytes(file_id, pdf_bytes)
         else:
             print(f"[PDF CACHE HIT] Using cached PDF for PDF search: {file_id}")
@@ -4520,6 +4696,7 @@ async def student_pdf_search(
         )
 @app.get("/student-pdf-meta")
 async def student_pdf_meta(
+    request: Request,
     student_id: str,
     file_id: str,
     db: Session = Depends(get_db)
@@ -4529,10 +4706,7 @@ async def student_pdf_meta(
     print(f"file_id    = {file_id}")
 
     # ---------------- Permission check ----------------
-    allowed_data = get_allowed_pdfs_for_student(
-        student_id=student_id,
-        db=db
-    )
+    allowed_data = get_openable_booklets(request, student_id, db)
 
     if not allowed_data:
         raise HTTPException(
@@ -4557,8 +4731,8 @@ async def student_pdf_meta(
 
         if pdf_bytes is None:
             print(f"[PDF CACHE MISS] Downloading file {file_id}")
-            request = drive_service.files().get_media(fileId=file_id)
-            pdf_bytes = request.execute()
+            media_request = drive_service.files().get_media(fileId=file_id)
+            pdf_bytes = media_request.execute()
             set_cached_pdf_bytes(file_id, pdf_bytes)
         else:
             print(f"[PDF CACHE HIT] Using cached PDF {file_id}")
@@ -4579,6 +4753,7 @@ async def student_pdf_meta(
 
 @app.get("/student-pdf")
 async def student_pdf(
+    request: Request,
     student_id: str,
     file_id: str,
     page: int = 1,
@@ -4588,7 +4763,7 @@ async def student_pdf(
     print(f"student_id = {student_id}")
     print(f"file_id    = {file_id}")
 
-    allowed_data = get_allowed_pdfs_for_student(student_id=student_id, db=db)
+    allowed_data = get_openable_booklets(request, student_id, db)
 
     if not allowed_data:
         raise HTTPException(
@@ -4766,8 +4941,8 @@ async def student_pdf(
 
         if pdf_bytes is None:
             print(f"[PDF CACHE MISS] Downloading file {file_id} from Drive for viewer shell")
-            request = drive_service.files().get_media(fileId=file_id)
-            pdf_bytes = request.execute()
+            media_request = drive_service.files().get_media(fileId=file_id)
+            pdf_bytes = media_request.execute()
             set_cached_pdf_bytes(file_id, pdf_bytes)
         else:
             print(f"[PDF CACHE HIT] Using cached PDF for viewer shell: {file_id}")
@@ -5319,7 +5494,7 @@ def resolve_pdf_selection(query, allowed_pdf_files):
 
     for pdf in allowed_pdf_files:
 
-        if query in pdf["name"].lower():
+        if query in pdf.get("label", pdf["name"]).lower():
             return pdf
 
     return None
@@ -5549,6 +5724,7 @@ def is_page_followup(query: str) -> bool:
     return False
 @app.get("/search")
 async def search_pdfs(
+    request: Request,
     query: str,
     reasoning: str,
     user_id: str,
@@ -5588,11 +5764,27 @@ async def search_pdfs(
        #     "snippet": "Your query does not seem to be educational or relevant.",
         #    "links": []
        # }])
-    student = (
-        db.query(Student)
-        .filter(Student.name == user_id)
-        .first()
-    )
+    teacher = get_logged_in_teacher(request, db)
+
+    if teacher:
+        # Teachers have no student record, so fill in what the chat needs
+        student = Student(
+            student_id=teacher.username,
+            name=f"{teacher.full_name} (teacher)",
+            parent_email=teacher.email or "",
+            class_name="Teacher",
+            student_year="",
+            center_code=teacher.center_code
+        )
+        audience = "a teacher at a tutoring academy for school students"
+    else:
+        student = (
+            db.query(Student)
+            .filter(Student.name == user_id)
+            .first()
+        )
+        if student:
+            audience = f"a {student.class_name} student in {student.student_year}"
 
     if not student:
         print(f"[ERROR] No student found for chatbot user_id={user_id}")
@@ -5660,19 +5852,21 @@ async def search_pdfs(
     print(f"        student_id      = {student.student_id}")
     print(f"        class_name DB   = {student.class_name}")
     print(f"        student_year DB = {student.student_year}")
-    allowed_pdf_data = get_allowed_pdfs_for_student(real_student_id, db)
-    allowed_pdf_files = allowed_pdf_data.get("files", []) if allowed_pdf_data else []
+    if teacher:
+        allowed_pdf_data = get_booklets_for_teacher(teacher, db)
+    else:
+        allowed_pdf_data = get_allowed_pdfs_for_student(real_student_id, db)
+    # Every term may be explained, but only allowed_pdf_files may be opened.
+    allowed_pdf_files = allowed_pdf_data["files"] if allowed_pdf_data else []
+    answer_pdf_files = allowed_pdf_data["answer_files"] if allowed_pdf_data else []
     current_term = allowed_pdf_data["current_term"] if allowed_pdf_data else ""
 
-    print("[DEBUG] Allowed PDFs for student:")
-    for apdf in allowed_pdf_files:
-        print(f"        allowed_pdf name = {apdf.get('name')}, id = {apdf.get('id')}")
+    print(f"[DEBUG] Booklets this user may open: {len(allowed_pdf_files)}")
     # ------------------ Step 1: Find this student's booklet chunks ------------------
-    # Answers and links may only use booklets that the viewer will open.
     # Keep one copy for the whole request, in case the index is rebuilt meanwhile.
     booklet_index, booklet_chunks = FAISS_INDEX, FAISS_METADATA
     allowed_chunks = match_chunks_to_booklets(
-        booklet_chunks, allowed_pdf_files, normalize_pdf_name
+        booklet_chunks, answer_pdf_files, normalize_pdf_name
     )
     print(f"[DEBUG] allowed_chunks count = {len(allowed_chunks)}")
 
@@ -5716,12 +5910,20 @@ async def search_pdfs(
 
         # The term comes from this reply, else from the question it answers
         term_source = query if names_a_term(query) else state["pending_query"]
+        if teacher:
+            choices = teacher_booklets_for_request(
+                f"{query} {state['pending_query']}", answer_pdf_files, current_term
+            )
+        else:
+            choices = booklets_for_request(
+                term_source, answer_pdf_files, current_term
+            )
         pdf_choice = resolve_pdf_selection(
             query=query,
-            allowed_pdf_files=booklets_for_request(
-                term_source, allowed_pdf_files, current_term
-            )
+            allowed_pdf_files=choices
         )
+        if teacher and not pdf_choice and len(choices) == 1:
+            pdf_choice = choices[0]
 
         if pdf_choice:
             
@@ -5818,7 +6020,7 @@ async def search_pdfs(
         print(f"[DEBUG] Extracted query_week = {query_week}")
 
         filtered_pdfs = []
-        # The term the student named, or the current term if they named none
+        # Nothing matches if the student named a term they may not open
         for pdf in booklets_for_request(query, allowed_pdf_files, current_term):
             name_lower = pdf.get("name", "").lower()
 
@@ -5841,6 +6043,15 @@ async def search_pdfs(
             else:
                 print("[DEBUG] PDF did NOT match week filter")
 
+        too_many = False
+        if teacher:
+            filtered_pdfs = teacher_booklets_for_request(
+                query, allowed_pdf_files, current_term
+            )
+            if len(filtered_pdfs) > MAX_TEACHER_BOOKLETS:
+                too_many = True
+                filtered_pdfs = []
+
         print(f"[DEBUG] filtered_pdfs count = {len(filtered_pdfs)}")
         pdf_urls_to_send = []   # Keep this for backward compatibility
         
@@ -5850,18 +6061,26 @@ async def search_pdfs(
             for pdf in filtered_pdfs:
 
                 frontend_pdf_url = (
-                    f"{FRONTEND_PUBLIC_BASE_URL}/pdf-viewer"
+                    f"{booklet_viewer_base_url(request)}/pdf-viewer"
                     f"?student_id={real_student_id}&file_id={pdf['id']}"
                 )
 
                 pdf_urls_to_send.append(frontend_pdf_url)
 
                 pdfs_to_send.append({
-                    "name": pdf.get("name", "booklet.pdf"),
+                    "name": pdf.get("label") or pdf.get("name", "booklet.pdf"),
                     "url": frontend_pdf_url
                 })
 
             answer_text = "Here are the PDFs you requested:"
+        elif too_many:
+            answer_text = TOO_MANY_BOOKLETS_MESSAGE
+        elif not teacher and names_another_term(query, current_term):
+            answer_text = (
+                f"You can only open booklets from {allowed_pdf_data['current_term']}, "
+                "the current term. If you have a question about another term's "
+                "work, ask me and I'll explain it here."
+            ) if allowed_pdf_data else "No PDFs found."
         else:
             answer_text = "No PDFs found."
             print("[DEBUG] No filtered PDFs found, returning 'No PDFs found.'")
@@ -5914,10 +6133,28 @@ async def search_pdfs(
         # ---------------------------------------------
         # Multiple PDF check
         # ---------------------------------------------
-        page_booklets = booklets_for_request(query, allowed_pdf_files, current_term)
+        if teacher:
+            page_booklets = teacher_booklets_for_request(
+                query, answer_pdf_files, current_term
+            )
+        else:
+            page_booklets = booklets_for_request(
+                query, answer_pdf_files, current_term
+            )
 
         if selected_pdf is None and len(page_booklets) == 1:
             selected_pdf = page_booklets[0]
+
+        if (
+            teacher
+            and selected_pdf is None
+            and len(page_booklets) > MAX_TEACHER_BOOKLETS
+        ):
+            return JSONResponse({
+                "source_name": "Academy Answer",
+                "answer_markdown": TOO_MANY_BOOKLETS_MESSAGE,
+                "links": []
+            })
 
         if len(page_booklets) > 1 and selected_pdf is None:
 
@@ -5931,7 +6168,7 @@ async def search_pdfs(
             db.commit()
 
             pdf_names = "\n".join(
-                f"- {pdf['name']}"
+                f"- {pdf.get('label', pdf['name'])}"
                 for pdf in page_booklets
             )
 
@@ -6044,6 +6281,20 @@ async def search_pdfs(
     print(f"[DEBUG] use_context_only = {use_context_only}")
     print(f"[DEBUG] booklet_index is None? {booklet_index is None}")
     print(f"[DEBUG] booklet_chunks is None? {booklet_chunks is None}")
+
+    if teacher:
+        # Keep to the class, year or term the teacher named, if any
+        wanted_ids = {
+            pdf["id"]
+            for pdf in teacher_booklets_for_question(
+                query, answer_pdf_files, current_term
+            )
+        }
+        allowed_chunks = {
+            position: booklet
+            for position, booklet in allowed_chunks.items()
+            if booklet["id"] in wanted_ids
+        }
 
     faiss_available = booklet_index is not None and booklet_chunks is not None
     print(f"[DEBUG] faiss_available = {faiss_available}")
@@ -6283,7 +6534,7 @@ async def search_pdfs(
         print("No row found in FranchiseLocation table.")
     if page_context:
         gpt_prompt = f"""
-        You are an educational assistant for a {class_name} student in {student_year}, located in {country} {state}.
+        You are an educational assistant for {audience}, located in {country} {state}.
 
         Conversation History:
         {conversation_history}
@@ -6363,7 +6614,7 @@ async def search_pdfs(
 
     elif use_gpt_only or not top_chunks:
         gpt_prompt = f"""
-        You are an educational assistant for a {class_name} student in {student_year}, located in {country} {state}.
+        You are an educational assistant for {audience}, located in {country} {state}.
 
         Conversation History:
         {conversation_history}
@@ -6393,7 +6644,7 @@ async def search_pdfs(
         """
     else:
         gpt_prompt = f"""
-    You are an educational assistant for a {class_name} student in {student_year}, located in {country} {state}.
+    You are an educational assistant for {audience}, located in {country} {state}.
 
     Conversation History:
     {conversation_history}
@@ -6603,8 +6854,15 @@ async def search_pdfs(
         top_pdf_name = top_doc.get("pdf_name")
         top_pdf_page = top_doc.get("page_number")
 
+        # The student's own booklet that this chunk was matched to
+        matched_pdf = top_doc["booklet"]
+        can_open = any(pdf["id"] == matched_pdf["id"] for pdf in allowed_pdf_files)
+
         # append PDF metadata to assistant answer
-        pdf_metadata = f"[PDF used: {top_pdf_name if top_pdf_name is not None else 'N/A'} (Page {top_pdf_page if top_pdf_page is not None else 'N/A'})]"
+        pdf_place = f"Page {top_pdf_page if top_pdf_page is not None else 'N/A'}"
+        if not can_open:
+            pdf_place = f"{matched_pdf['term'].title()}, {pdf_place}"
+        pdf_metadata = f"[PDF used: {top_pdf_name if top_pdf_name is not None else 'N/A'} ({pdf_place})]"
         answer_text = f"{answer_text}\n{pdf_metadata}"
         # --------------------------------------------------
         # Build frontend PDF link for Academy Answer
@@ -6613,18 +6871,15 @@ async def search_pdfs(
 
         print("\n================ PDF LINK BUILD DEBUG START ================")
 
-        # The student's own booklet that this chunk was matched to
-        matched_pdf = top_doc.get("booklet")
-
         # --------------------------------------------------
         # Build frontend URL
         # --------------------------------------------------
-        if matched_pdf:
+        top_pdf_file_id = matched_pdf.get("id")
 
-            top_pdf_file_id = matched_pdf.get("id")
+        if can_open:
 
             frontend_url = (
-                f"{FRONTEND_PUBLIC_BASE_URL}/pdf-viewer"
+                f"{booklet_viewer_base_url(request)}/pdf-viewer"
                 f"?student_id={real_student_id}"
                 f"&file_id={top_pdf_file_id}"
             )
@@ -6641,7 +6896,7 @@ async def search_pdfs(
 
         else:
 
-            print("[WARNING] Unable to locate matching PDF.")
+            print("[DEBUG] No link: the booklet is not from the current term.")
         print("================ PDF LINK BUILD DEBUG END ================\n")
 
     # ------------------ Step 9: Prepare final results ------------------
