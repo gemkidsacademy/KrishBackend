@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install pytest requests fastapi==0.119.0 PyJWT==2.10.1 httpx==0.28.1 openai==2.3.0
+      - run: pip install pytest requests fastapi==0.119.0 PyJWT==2.10.1 httpx==0.28.1 openai==2.3.0 google-auth==2.41.1
       - run: pytest tests --ignore=tests/regression -v
 
   live:

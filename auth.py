@@ -58,6 +58,8 @@ PUBLIC_PATHS = {
     "/welcome-quote",
     # Public demo chatbot on the Gem AI portal
     "/guest-chatbot",
+    # Says only whether the Google voice is set up
+    "/api/read-aloud/status",
 }
 
 
