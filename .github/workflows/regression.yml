@@ -25,6 +25,28 @@ jobs:
       - run: pip install pytest requests fastapi==0.119.0 PyJWT==2.10.1 httpx==0.28.1 openai==2.3.0 google-auth==2.41.1 pytz==2026.2
       - run: pytest tests --ignore=tests/regression -v
 
+  booklet-search:
+    # Everything in requirements.txt, on the Python version Railway uses.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest cryptography
+      - run: pytest tests --ignore=tests/regression -q
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:test@localhost/postgres
+
   live:
     # Check the deployed chatbot answers: after each change to main, every
     # 5 days, and on manual runs.
