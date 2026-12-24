@@ -11,6 +11,9 @@ from booklet_access import (
     access_has_ended,
     access_is_open,
     all_term_booklets,
+    asks_what_is_covered,
+    booklet_overview,
+    booklets_for_question,
     booklets_for_request,
     current_term_booklets,
     find_term_folders,
@@ -319,3 +322,69 @@ def test_teachers_open_the_current_term_and_ask_for_the_rest():
         assert "get_logged_in_centre_admin(request, db)" in functions[name]
         assert "BookletAccessRequest.center_code == admin.center_code" in functions[name]
     assert "get_logged_in_teacher(request, db)" in functions["request_booklet_access"]
+
+
+@pytest.mark.parametrize("query", [
+    "what topic are civered for term 3 week 1 ?",
+    "What topics are covered in the term 3 week 1 booklet?",
+    "summarise week 2",
+    "what will I learn in week 5",
+    "tell me about term 2",
+])
+def test_recognises_a_question_about_what_is_covered(query):
+    assert asks_what_is_covered(query)
+
+
+@pytest.mark.parametrize("query", [
+    "fetch term 3 week 1 booklet",
+    "week 1 booklet",
+    "send me the pdf that covers week 1",
+    "summarise page 5 of week 1",
+    "explain question 3 from term 3 week 1",
+    "what topics are there in fractions?",
+    "Tom saves $5 in week 1 and $7 in week 2. How much is that?",
+])
+def test_leaves_other_questions_alone(query):
+    assert not asks_what_is_covered(query)
+
+
+NAMED = [
+    {"id": f"t{term}w{week}{subject}", "term": f"term {term}",
+     "name": f"Year 6 Foundational -{subject} (T{term}, W{week})_teacher copy.pdf"}
+    for term in (3, 4) for week in (1, 3, 11) for subject in ("English", "Maths")
+]
+
+
+def ids_for(query):
+    return [b["id"] for b in booklets_for_question(query, NAMED, "Term 4")]
+
+
+def test_a_question_about_a_week_uses_that_weeks_booklets():
+    # This was answered from Term 3, Week 3, and said nothing was found.
+    assert ids_for("what topic are civered for term 3 week 1 ?") == ["t3w1English", "t3w1Maths"]
+    assert ids_for("what topics are in week 11") == ["t4w11English", "t4w11Maths"]
+    assert ids_for("topics for term 3 weeks 1 and 3") == [
+        "t3w1English", "t3w1Maths", "t3w3English", "t3w3Maths"]
+    assert ids_for("how did we do fractions in term 3 week 3") == ["t3w3English", "t3w3Maths"]
+
+
+def test_never_describes_another_week_when_the_week_is_missing():
+    assert ids_for("what topics are covered in term 3 week 9") == []
+
+
+def test_other_questions_still_use_every_booklet():
+    assert len(ids_for("explain fractions")) == len(NAMED)
+    assert len(ids_for("in week 1 Tom saves $5, how much in 3 weeks?")) == len(NAMED)
+    assert len(ids_for("what is term 50 of the sequence")) == len(NAMED)
+
+
+def test_an_overview_shows_every_page_of_every_booklet():
+    chunk = lambda page, index, text: {
+        "page_number": page, "chunk_index": index, "chunk_text": text}
+    long_booklet = [chunk(page, 0, "x" * 800) for page in range(1, 200)]
+    text = booklet_overview([
+        ("Long", long_booklet),
+        ("Maths", [chunk(2, 0, "Angles"), chunk(1, 1, "more"), chunk(1, 0, "Fractions")]),
+    ], max_characters=4000)
+    assert len(text) < 4100
+    assert text.endswith("BOOKLET: Maths\nPage 1: Fractions\nPage 2: Angles")
