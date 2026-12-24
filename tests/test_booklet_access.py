@@ -1,10 +1,15 @@
 """Chatbot answers and links must only use booklets the viewer will open."""
 import ast
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from booklet_access import (
+    access_end,
+    access_has_ended,
+    access_is_open,
     all_term_booklets,
     booklets_for_request,
     current_term_booklets,
@@ -251,3 +256,66 @@ def test_teacher_access_needs_a_signed_teacher_login():
     assert "get_logged_in_teacher(request, db)" in functions["teacher_session"]
     for name in ("student_pdf_page", "student_pdf_search", "student_pdf_meta", "student_pdf"):
         assert "get_openable_booklets(request, student_id, db)" in functions[name]
+
+
+def test_every_login_replaces_the_last_ones_token():
+    # The website keeps the old token when a login returns none, so a student
+    # who used an email code after a teacher was given the teacher's booklets.
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    logins = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            isinstance(d, ast.Call) and d.args
+            and getattr(d.args[0], "value", None)
+            in {"/verify-otp", "/login", "/login-GemKidsAcademyChatbot"}
+            for d in node.decorator_list
+        )
+    ]
+    assert len(logins) == 3
+    for login in logins:
+        # A reply to a login is a dict with a "message"
+        replies = [
+            {key.value for key in node.keys if isinstance(key, ast.Constant)}
+            for node in ast.walk(login) if isinstance(node, ast.Dict)
+        ]
+        replies = [reply for reply in replies if "message" in reply]
+        assert replies
+        assert all("access_token" in reply for reply in replies), login.name
+
+
+def test_a_teacher_login_counts_only_for_the_teacher():
+    source = MAIN.read_text(encoding="utf-8")
+    assert "if teacher and student_id == teacher.username:" in source
+    assert "if teacher and user_id != teacher.full_name:" in search_source()
+
+
+def test_approved_access_lasts_seven_days():
+    approved_at = datetime(2026, 12, 24, 7, 0)
+    access = SimpleNamespace(status="approved", expires_at=access_end(approved_at))
+    almost = approved_at + timedelta(days=7, seconds=-1)
+    week_later = approved_at + timedelta(days=7)
+    assert access_is_open(access, approved_at) and access_is_open(access, almost)
+    assert not access_is_open(access, week_later)
+    assert access_has_ended(access, week_later) and not access_has_ended(access, almost)
+
+
+@pytest.mark.parametrize("status", ["pending", "declined"])
+def test_only_an_approval_opens_a_booklet(status):
+    access = SimpleNamespace(status=status, expires_at=None)
+    assert not access_is_open(access, datetime(2026, 12, 24))
+
+
+def test_teachers_open_the_current_term_and_ask_for_the_rest():
+    functions = {
+        node.name: ast.get_source_segment(MAIN.read_text(encoding="utf-8"), node)
+        for node in ast.parse(MAIN.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef)
+    }
+    assert '"files": booklets,' not in functions["get_booklets_for_teacher"]
+    assert "access_is_open(access, now)" in functions["get_booklets_for_teacher"]
+    # Only an admin of the teacher's own centre sees and answers a request
+    for name in ("list_booklet_access_requests", "decide_booklet_access"):
+        assert "get_logged_in_centre_admin(request, db)" in functions[name]
+        assert "BookletAccessRequest.center_code == admin.center_code" in functions[name]
+    assert "get_logged_in_teacher(request, db)" in functions["request_booklet_access"]
