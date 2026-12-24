@@ -269,11 +269,12 @@ def test_every_login_replaces_the_last_ones_token():
     ]
     assert len(logins) == 3
     for login in logins:
+        # A reply to a login is a dict with a "message"
         replies = [
-            {key.value for key in node.value.keys if isinstance(key, ast.Constant)}
-            for node in ast.walk(login)
-            if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict)
+            {key.value for key in node.keys if isinstance(key, ast.Constant)}
+            for node in ast.walk(login) if isinstance(node, ast.Dict)
         ]
+        replies = [reply for reply in replies if "message" in reply]
         assert replies
         assert all("access_token" in reply for reply in replies), login.name
 
