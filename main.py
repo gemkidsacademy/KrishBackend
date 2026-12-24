@@ -75,7 +75,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import ai_models
 import speech
 from auth import AuthMiddleware, issue_token
-from visitor_time import visitor_now
+from visitor_time import date_rule, visitor_now
 from booklet_access import (
     ACCESS_DAYS,
     access_end,
@@ -1282,6 +1282,7 @@ Rules:
         for msg in request.context[-6:]:
             role = "assistant" if msg.role.lower() in ("assistant", "bot") else "user"
             messages.append({"role": role, "content": msg.content})
+        messages.append({"role": "system", "content": date_rule(visitor_now(request.time_zone))})
         messages.append({"role": "user", "content": request.query})
 
         print("[STEP] Sending to OpenAI API...")
