@@ -7,12 +7,16 @@ Rules, set by Gem on 24 Dec 2026:
   link follow this, or a student is given a link that the viewer refuses.
 - When a student asks for a booklet without naming a term, they mean the
   current term's booklet.
-- Teachers may open every class, year and term. The current-term default for
-  requests is the same for them.
+- Teachers may open the current term's booklets of every class and year. For a
+  booklet from another term they ask their centre admins, whose approval opens
+  that one booklet for 7 days. Answers may explain from every term.
 
 No third-party imports, so the tests run without the rest of the app.
 """
 import re
+from datetime import timedelta
+
+ACCESS_DAYS = 7
 
 _DRIVE_ID_PATTERNS = (
     r"/d/([a-zA-Z0-9_-]+)",
@@ -100,6 +104,20 @@ def booklets_for_request(query, booklets, current_term):
     if wanted is None:
         return current_term_booklets(booklets, current_term)
     return [b for b in booklets if _term_number(b["term"]) == wanted]
+
+
+def access_end(approved_at):
+    """When access to a requested booklet ends."""
+    return approved_at + timedelta(days=ACCESS_DAYS)
+
+
+def access_is_open(access, now):
+    """True while a teacher may open a booklet they asked for."""
+    return access.status == "approved" and now < access.expires_at
+
+
+def access_has_ended(access, now):
+    return access.status == "approved" and now >= access.expires_at
 
 
 def all_term_booklets(folders, files, root_id):

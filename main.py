@@ -11,7 +11,7 @@ import re
 from fastapi.responses import StreamingResponse
 from io import BytesIO
 from sqlalchemy.orm import Session
-from fastapi import Depends
+from fastapi import BackgroundTasks, Depends
 
 from langchain_core.documents import Document
 from tempfile import NamedTemporaryFile
@@ -57,6 +57,7 @@ from werkzeug.security import generate_password_hash
 import uuid
 from uuid import uuid4
 from datetime import datetime, timedelta
+from html import escape as html_escape
 
 import json
 import os
@@ -75,6 +76,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from auth import AuthMiddleware, issue_token
 from visitor_time import visitor_now
 from booklet_access import (
+    ACCESS_DAYS,
+    access_end,
+    access_has_ended,
+    access_is_open,
     all_term_booklets,
     booklets_for_request,
     current_term_booklets,
@@ -191,6 +196,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://gemai.gemkidsacademy.com.au",
+        "https://gemai.gemkidsacademy.com",
         "https://krish-chat-bot.vercel.app",
         "https://gamified-quiz-peach.vercel.app",
         "https://krish-chat-bot-new.vercel.app",
@@ -485,6 +491,34 @@ class CenterTeacher(Base):
     email = Column(String, nullable=True)
     phone_number = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class BookletAccessRequest(Base):
+    """A teacher's request to open one booklet from another term.
+
+    Times are in UTC. Access ends at expires_at, set when a centre admin approves.
+    """
+    __tablename__ = "booklet_access_requests"
+
+    id = Column(Integer, primary_key=True, index=True)
+    teacher_username = Column(String, nullable=False, index=True)
+    teacher_name = Column(String, nullable=False)
+    center_code = Column(String, nullable=False, index=True)
+    file_id = Column(String, nullable=False)
+    booklet_name = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="pending")  # approved, declined
+    requested_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    decided_at = Column(DateTime, nullable=True)
+    decided_by = Column(String, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+
+
+class BookletAccessRequestCreate(BaseModel):
+    file_id: str
+
+
+class BookletAccessDecision(BaseModel):
+    approve: bool
 
 
 class Student(Base):
@@ -4286,6 +4320,11 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
 TEACHER_BOOKLETS_CACHE = TTLCache(maxsize=1, ttl=ALLOWED_PDFS_CACHE_TTL_SECONDS)
 # More matches than this and a teacher is asked for the class and year
 MAX_TEACHER_BOOKLETS = 12
+PORTAL_PUBLIC_BASE_URL = "https://gemai.gemkidsacademy.com.au"
+LOCKED_BOOKLETS_MESSAGE = (
+    "You can open booklets from the current term. For a booklet from another "
+    f"term, ask your centre admin for access. It lasts {ACCESS_DAYS} days."
+)
 TOO_MANY_BOOKLETS_MESSAGE = (
     "That matches a lot of booklets. Please add the class, year and week, "
     "such as \"Year 3 Selective Term 2 Week 1 booklet\"."
@@ -4295,7 +4334,7 @@ TOO_MANY_BOOKLETS_MESSAGE = (
 def get_logged_in_teacher(request: Request, db: Session):
     """The teacher making this request, or None.
 
-    Teachers may open every booklet, so only the signed login token counts,
+    Teachers may open more than students, so only the signed login token counts,
     never a name or id in the address. The teacher must still be on the list.
     """
     claims = getattr(request.state, "auth", None) or {}
@@ -4328,7 +4367,11 @@ def list_drive_items(mime_type: str):
 
 
 def get_booklets_for_teacher(teacher, db: Session):
-    """Every class, year and term, in the same shape as for a student."""
+    """The booklets of every class and year, in the same shape as for a student.
+
+    Every term may be explained. The current term may be opened, and so may a
+    booklet that a centre admin has given this teacher access to.
+    """
     booklets = TEACHER_BOOKLETS_CACHE.get("all")
     if booklets is None:
         try:
@@ -4350,11 +4393,217 @@ def get_booklets_for_teacher(teacher, db: Session):
         )
         .first()
     )
-    return {
-        "current_term": term.term_name if term else "",
-        "files": booklets,
-        "answer_files": booklets
+    current_term = term.term_name if term else ""
+    requests = latest_access_requests(teacher, db)
+    now = datetime.utcnow()
+    granted_ids = {
+        file_id for file_id, access in requests.items() if access_is_open(access, now)
     }
+    return {
+        "current_term": current_term,
+        "files": [
+            b for b in booklets
+            if b["id"] in granted_ids or b["term"] == current_term.strip().lower()
+        ],
+        "answer_files": booklets,
+        "pending_ids": {
+            file_id for file_id, access in requests.items()
+            if access.status == "pending"
+        }
+    }
+
+
+def latest_access_requests(teacher, db: Session):
+    """This teacher's newest request for each booklet, by file id."""
+    rows = (
+        db.query(BookletAccessRequest)
+        .filter(
+            BookletAccessRequest.teacher_username == teacher.username,
+            BookletAccessRequest.center_code == teacher.center_code
+        )
+        .order_by(BookletAccessRequest.id)
+        .all()
+    )
+    return {row.file_id: row for row in rows}
+
+
+def get_logged_in_centre_admin(request: Request, db: Session):
+    """The centre admin making this request. Only the signed login token counts."""
+    claims = getattr(request.state, "auth", None) or {}
+    admin = None
+    if claims.get("kind") == "admin":
+        admin = (
+            db.query(AdminUser)
+            .filter(
+                AdminUser.username == claims["sub"],
+                AdminUser.role == "CENTER_ADMIN"
+            )
+            .first()
+        )
+    if not admin or not admin.center_code:
+        raise HTTPException(status_code=403, detail="Please log in as a centre admin.")
+    return admin
+
+
+def send_booklet_access_email(to_emails, subject: str, text: str, link: str, link_text: str):
+    """Runs after the reply is sent, so a failed email never undoes a request."""
+    message = Mail(
+        from_email="noreply@gemkidsacademy.com.au",
+        to_emails=to_emails,
+        subject=subject,
+        html_content=(
+            '<div style="font-family:Arial,sans-serif;font-size:15px;color:#333">'
+            f"<p>{html_escape(text)}</p>"
+            f'<p><a href="{link}">{link_text}</a></p>'
+            "<p>Gem Kids Academy</p></div>"
+        ),
+        # Each admin gets their own copy, without the others' addresses
+        is_multiple=True
+    )
+    try:
+        SendGridAPIClient(SENDGRID_API_KEY).send(message)
+    except Exception as e:
+        print(f"[ERROR] Booklet access email was not sent: {type(e).__name__}")
+
+
+@app.post("/booklet-access-requests")
+def request_booklet_access(
+    data: BookletAccessRequestCreate,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    """A teacher asks their centre admins to open a booklet from another term."""
+    teacher = get_logged_in_teacher(request, db)
+    if not teacher:
+        raise HTTPException(status_code=403, detail="Please log in as a teacher.")
+
+    booklets = get_booklets_for_teacher(teacher, db)
+    if not booklets:
+        raise HTTPException(status_code=503, detail="The booklets can't be reached right now.")
+    booklet = next((b for b in booklets["answer_files"] if b["id"] == data.file_id), None)
+    if not booklet:
+        raise HTTPException(status_code=404, detail="Booklet not found.")
+    if any(b["id"] == data.file_id for b in booklets["files"]):
+        return {"status": "approved"}
+    if data.file_id in booklets["pending_ids"]:
+        return {"status": "pending"}
+
+    db.add(BookletAccessRequest(
+        teacher_username=teacher.username,
+        teacher_name=teacher.full_name,
+        center_code=teacher.center_code,
+        file_id=booklet["id"],
+        booklet_name=booklet["label"]
+    ))
+    db.commit()
+
+    admins = (
+        db.query(AdminUser)
+        .filter(
+            AdminUser.center_code == teacher.center_code,
+            AdminUser.role == "CENTER_ADMIN"
+        )
+        .all()
+    )
+    emails = sorted({a.email.strip().lower() for a in admins if (a.email or "").strip()})
+    if emails:
+        background_tasks.add_task(
+            send_booklet_access_email,
+            emails,
+            "A teacher is asking for a booklet",
+            f"{teacher.full_name} is asking to open \"{booklet['label']}\". "
+            f"If you approve, they can open it for {ACCESS_DAYS} days.",
+            f"{PORTAL_PUBLIC_BASE_URL}/admin?open=booklet-requests",
+            "Approve or decline"
+        )
+    else:
+        print(f"[WARNING] No centre admin email for centre '{teacher.center_code}'")
+    return {"status": "pending"}
+
+
+@app.get("/booklet-access-requests")
+def list_booklet_access_requests(request: Request, db: Session = Depends(get_db)):
+    """The requests of the admin's own centre: all that wait, and the last 50 others."""
+    admin = get_logged_in_centre_admin(request, db)
+    rows = (
+        db.query(BookletAccessRequest)
+        .filter(BookletAccessRequest.center_code == admin.center_code)
+        .order_by(BookletAccessRequest.id.desc())
+    )
+    waiting = rows.filter(BookletAccessRequest.status == "pending").all()
+    decided = rows.filter(BookletAccessRequest.status != "pending").limit(50).all()
+
+    def utc(value):
+        return f"{value.isoformat()}Z" if value else None
+
+    now = datetime.utcnow()
+    return {"requests": [
+        {
+            "id": row.id,
+            "teacher_name": row.teacher_name,
+            "booklet_name": row.booklet_name,
+            "status": "ended" if access_has_ended(row, now) else row.status,
+            "requested_at": utc(row.requested_at),
+            "decided_by": row.decided_by,
+            "expires_at": utc(row.expires_at),
+        }
+        for row in waiting + decided
+    ]}
+
+
+@app.post("/booklet-access-requests/{request_id}/decision")
+def decide_booklet_access(
+    request_id: int,
+    data: BookletAccessDecision,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    admin = get_logged_in_centre_admin(request, db)
+    row = (
+        db.query(BookletAccessRequest)
+        .filter(
+            BookletAccessRequest.id == request_id,
+            BookletAccessRequest.center_code == admin.center_code
+        )
+        .with_for_update()
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Request not found.")
+    if row.status != "pending":
+        raise HTTPException(status_code=409, detail="This request was already answered.")
+
+    now = datetime.utcnow()
+    row.status = "approved" if data.approve else "declined"
+    row.decided_at = now
+    row.decided_by = admin.full_name
+    row.expires_at = access_end(now) if data.approve else None
+    status, booklet_name = row.status, row.booklet_name
+
+    teacher = (
+        db.query(CenterTeacher)
+        .filter(CenterTeacher.username == row.teacher_username)
+        .first()
+    )
+    teacher_email = ((teacher.email if teacher else "") or "").strip()
+    db.commit()
+
+    if teacher_email:
+        background_tasks.add_task(
+            send_booklet_access_email,
+            [teacher_email],
+            f"Your booklet request was {status}",
+            f"Your request to open \"{booklet_name}\" was {status}."
+            + (
+                f" You can open it for {ACCESS_DAYS} days. Ask the chatbot for it again."
+                if data.approve else ""
+            ),
+            f"{FRONTEND_PUBLIC_BASE_URL}/teacher",
+            "Open the chatbot"
+        )
+    return {"status": status}
 
 
 def get_openable_booklets(request: Request, student_id: str, db: Session):
@@ -6051,13 +6300,28 @@ async def search_pdfs(
                 print("[DEBUG] PDF did NOT match week filter")
 
         too_many = False
+        locked_pdfs = []
         if teacher:
-            filtered_pdfs = teacher_booklets_for_request(
-                query, allowed_pdf_files, current_term
+            found = teacher_booklets_for_request(
+                query, answer_pdf_files, current_term
             )
-            if len(filtered_pdfs) > MAX_TEACHER_BOOKLETS:
+            if len(found) > MAX_TEACHER_BOOKLETS:
                 too_many = True
-                filtered_pdfs = []
+                found = []
+            open_ids = {pdf["id"] for pdf in allowed_pdf_files}
+            filtered_pdfs = [pdf for pdf in found if pdf["id"] in open_ids]
+            # The page shows a "Request access" button for each of these
+            locked_pdfs = [
+                {
+                    "file_id": pdf["id"],
+                    "name": pdf["label"],
+                    "status": (
+                        "pending" if pdf["id"] in allowed_pdf_data["pending_ids"]
+                        else "none"
+                    )
+                }
+                for pdf in found if pdf["id"] not in open_ids
+            ]
 
         print(f"[DEBUG] filtered_pdfs count = {len(filtered_pdfs)}")
         pdf_urls_to_send = []   # Keep this for backward compatibility
@@ -6080,6 +6344,10 @@ async def search_pdfs(
                 })
 
             answer_text = "Here are the PDFs you requested:"
+            if locked_pdfs:
+                answer_text += f"\n\n{LOCKED_BOOKLETS_MESSAGE}"
+        elif locked_pdfs:
+            answer_text = LOCKED_BOOKLETS_MESSAGE
         elif too_many:
             answer_text = TOO_MANY_BOOKLETS_MESSAGE
         elif not teacher and names_another_term(query, current_term):
@@ -6122,7 +6390,8 @@ async def search_pdfs(
             "source_name": "Academy Answer",
             "answer_markdown": answer_text,
             "links": pdf_urls_to_send,   # Existing frontend compatibility
-            "pdfs": pdfs_to_send         # New structured PDF data
+            "pdfs": pdfs_to_send,        # New structured PDF data
+            "locked_pdfs": locked_pdfs   # Booklets a teacher can request
         })
 
     
