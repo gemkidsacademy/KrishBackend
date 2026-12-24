@@ -263,10 +263,13 @@ service_account_info = json.loads(service_account_json)
 service_account_info["private_key"] = service_account_info["private_key"].replace("\\n", "\n")
 
 # 3️⃣ Initialize GCS client with credentials
+gcs_credentials = Credentials.from_service_account_info(service_account_info)
 gcs_client = storage.Client(
-    credentials=Credentials.from_service_account_info(service_account_info),
+    credentials=gcs_credentials,
     project=service_account_info["project_id"]
 )
+# Reads chatbot answers aloud, with the same Google account.
+google_speech = speech.google_session(gcs_credentials)
 
 # 4️⃣ Access your bucket
 gcs_bucket_name = "krishchatbot"
@@ -5830,6 +5833,12 @@ def strip_markdown(text: str) -> str:
 
     return text.strip()
 
+@app.get("/api/read-aloud/status")
+def read_aloud_status():
+    """Whether the Google voice is set up. False means OpenAI is reading."""
+    return speech.google_status(google_speech)
+
+
 @app.post("/chatbot/audio")
 async def chatbot_audio(
     request: AudioRequest,
@@ -5860,7 +5869,7 @@ async def chatbot_audio(
 
     try:
 
-        audio_bytes = await run_in_threadpool(speech.read_aloud, openai_client, text)
+        audio_bytes = await run_in_threadpool(speech.read_aloud, google_speech, openai_client, text)
 
         return StreamingResponse(
             BytesIO(audio_bytes),

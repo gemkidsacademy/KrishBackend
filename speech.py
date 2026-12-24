@@ -1,7 +1,12 @@
-"""Reads a chatbot answer aloud, as an MP3.
+"""Reads a chatbot answer aloud, as an MP3. Nothing is saved.
 
-OpenAI switches off gpt-4o-mini-tts and the other plain text to speech models
-on 6 January 2027 (https://developers.openai.com/api/docs/deprecations). The
+Google reads it: its first 1 million characters each month are free
+(https://cloud.google.com/text-to-speech/pricing). It needs the Cloud
+Text-to-Speech API turned on in the Google Cloud project that holds the
+booklets. If Google can't, OpenAI does it.
+
+OpenAI switches off gpt-4o-mini-tts and its other plain text to speech models
+on 6 January 2027 (https://developers.openai.com/api/docs/deprecations). Its
 replacement is a chat model that speaks. It can answer the text instead of
 reading it, so what it said is compared with what it was given.
 """
@@ -9,6 +14,13 @@ import base64
 import os
 import re
 from difflib import SequenceMatcher
+
+from google.auth.transport.requests import AuthorizedSession
+
+GOOGLE_API = "https://texttospeech.googleapis.com/v1"
+GOOGLE_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
+GOOGLE_VOICE = os.getenv("READ_ALOUD_VOICE") or "en-AU-Chirp3-HD-Aoede"
+GOOGLE_MAX_BYTES = 4500  # Google refuses more than 5,000 at once
 
 SPEECH_MODEL = os.getenv("AI_SPEECH_MODEL") or "gpt-audio-1.5"
 OLD_SPEECH_MODEL = "gpt-4o-mini-tts"  # stops working on 6 January 2027
@@ -54,7 +66,76 @@ def _speak(client, text):
     return base64.b64decode(audio.data)
 
 
-def read_aloud(client, text):
+def _split(text, limit=GOOGLE_MAX_BYTES):
+    """Pieces of at most `limit` bytes, cut after a sentence where possible,
+    then between words."""
+    pieces, piece = [], ""
+    for sentence in re.findall(r".+?(?:[.!?](?=\s)|\n|$)\s*", text, flags=re.S):
+        parts = [sentence]
+        if len(sentence.encode()) > limit:
+            parts = re.findall(r"\S{1,500}\s*", sentence)
+        for part in parts:
+            if piece and len((piece + part).encode()) > limit:
+                pieces.append(piece.strip())
+                piece = ""
+            piece += part
+    if piece.strip():
+        pieces.append(piece.strip())
+    return pieces
+
+
+def google_session(credentials):
+    return AuthorizedSession(credentials.with_scopes(GOOGLE_SCOPES))
+
+
+def _google_error(response):
+    """Google's short reason, such as SERVICE_DISABLED when the API is off."""
+    try:
+        error = response.json()["error"]
+        reasons = [d["reason"] for d in error.get("details", []) if "reason" in d]
+        return (reasons or [error.get("status")])[0] or f"HTTP {response.status_code}"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return f"HTTP {response.status_code}"
+
+
+def _google_speak(session, text):
+    audio = b""
+    for piece in _split(text):
+        response = session.post(f"{GOOGLE_API}/text:synthesize", timeout=60, json={
+            "input": {"text": piece},
+            "voice": {"languageCode": GOOGLE_VOICE[:5], "name": GOOGLE_VOICE},
+            "audioConfig": {"audioEncoding": "MP3"},
+        })
+        if response.status_code != 200:
+            raise SpeechError(f"Google: {_google_error(response)}")
+        audio += base64.b64decode(response.json()["audioContent"])
+    if not audio:
+        raise SpeechError("Google: no audio")
+    return audio
+
+
+def google_status(session):
+    """Whether Google can read aloud now. Listing voices is free."""
+    try:
+        response = session.get(
+            f"{GOOGLE_API}/voices", params={"languageCode": GOOGLE_VOICE[:5]}, timeout=20)
+        if response.status_code != 200:
+            return {"ready": False, "problem": _google_error(response)}
+        names = [voice["name"] for voice in response.json().get("voices", [])]
+    except Exception as error:
+        return {"ready": False, "problem": type(error).__name__}
+    if GOOGLE_VOICE not in names:
+        return {"ready": False, "problem": "voice not found", "voice": GOOGLE_VOICE}
+    return {"ready": True, "voice": GOOGLE_VOICE}
+
+
+def read_aloud(google, client, text):
+    try:
+        return _google_speak(google, text)
+    except Exception as error:
+        # A SpeechError is our own short text; other errors may quote the answer.
+        reason = error if isinstance(error, SpeechError) else type(error).__name__
+        print(f"[SPEECH] Google voice failed ({reason}); using OpenAI")
     for attempt in range(ATTEMPTS):
         try:
             return _speak(client, text)

@@ -82,3 +82,10 @@ def check(case):
         assert any(_norm(t) in a for t in case["any_of"]), f"none of {case['any_of']!r}" + where
     for text in case.get("none_of", []):
         assert _norm(text) not in a, f"must not say {text!r}" + where
+
+
+def test_read_aloud_uses_the_google_voice():
+    """If not ready, OpenAI reads instead, at a much higher price. The problem
+    SERVICE_DISABLED means the Text-to-Speech API is off in Google Cloud."""
+    status = requests.get(f"{BASE_URL}/api/read-aloud/status", timeout=60).json()
+    assert status.get("ready"), status
