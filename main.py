@@ -2058,6 +2058,33 @@ def verify_otp(
         "message": "OTP verified successfully",
         "user": student_info,
     }
+def teacher_user_info(teacher):
+    return {
+        "id": teacher.id,
+        "name": teacher.full_name,
+        "username": teacher.username,
+        "role": "TEACHER",
+        "email": teacher.email,
+        "class_name": "Teacher",
+        "center_code": teacher.center_code,
+    }
+
+
+@app.get("/teacher-session")
+def teacher_session(request: Request, db: Session = Depends(get_db)):
+    """Who a portal login token belongs to, for one-click chatbot login.
+
+    The portal and the chatbot sign their tokens the same way (see auth.py),
+    so a teacher signed in on the portal needs no second password.
+    """
+    teacher = get_logged_in_teacher(request, db)
+    if not teacher:
+        raise HTTPException(status_code=401, detail="Please log in")
+
+    user_contexts[teacher.full_name] = []
+    return {"user": teacher_user_info(teacher)}
+
+
 @app.post("/login-GemKidsAcademyChatbot")
 def login(
     data: LoginRequestChatbot,
@@ -2141,15 +2168,7 @@ def login(
             "access_token": issue_token(
                 "teacher", teacher.username, "CENTER_TEACHER", teacher.center_code
             ),
-            "user": {
-                "id": teacher.id,
-                "name": teacher.full_name,
-                "username": teacher.username,
-                "role": "TEACHER",
-                "email": teacher.email,
-                "class_name": "Teacher",
-                "center_code": teacher.center_code,
-            },
+            "user": teacher_user_info(teacher),
         }
 
     # --------------------------------------------------

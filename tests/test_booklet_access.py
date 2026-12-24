@@ -248,5 +248,6 @@ def test_teacher_access_needs_a_signed_teacher_login():
     check = functions["get_logged_in_teacher"]
     assert 'getattr(request.state, "auth", None)' in check
     assert 'claims.get("kind") != "teacher"' in check
+    assert "get_logged_in_teacher(request, db)" in functions["teacher_session"]
     for name in ("student_pdf_page", "student_pdf_search", "student_pdf_meta", "student_pdf"):
         assert "get_openable_booklets(request, student_id, db)" in functions[name]
