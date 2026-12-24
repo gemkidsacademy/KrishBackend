@@ -9,7 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, os.fspath(ROOT))
-from visitor_time import visitor_now  # noqa: E402
+from visitor_time import date_rule, visitor_now  # noqa: E402
 
 # 9:00 am on 12 January in Sydney is still 11 January in UTC and Dallas.
 NOW = datetime(2027, 1, 11, 22, 0, tzinfo=timezone.utc)
@@ -39,3 +39,16 @@ def test_guest_prompt_uses_the_visitors_date():
     source = (ROOT / "main.py").read_text(encoding="utf-8")
     line = re.search(r"^- Today's date.*$", source, re.M).group(0)
     assert "visitor_now(request.time_zone)" in line
+
+
+def test_date_rule_names_today_and_next_january():
+    rule = date_rule(visitor_now("Australia/Sydney", datetime(2026, 12, 24, 1, tzinfo=timezone.utc)))
+    assert "Thursday 24 December 2026" in rule
+    assert "January 2027 is after December 2026" in rule
+
+
+def test_the_date_rule_comes_right_before_the_question():
+    source = (ROOT / "main.py").read_text(encoding="utf-8")
+    assert re.search(
+        r"date_rule\(visitor_now\(request\.time_zone\)\)\}\)\n"
+        r"\s*messages\.append\(\{\"role\": \"user\", \"content\": request\.query\}\)", source)

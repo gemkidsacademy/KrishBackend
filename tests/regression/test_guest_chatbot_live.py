@@ -51,12 +51,24 @@ def test_website_and_shared_doc_loaded():
         assert info.get("extra_document_characters", 0) > 0, f"shared doc empty: {info}"
 
 
+def test_answers_come_from_a_current_model():
+    """OpenAI switches the gpt-4 models off on 14 January 2027. An older name
+    here means the current model was refused and the backup answered."""
+    model = ask("Which centres do you have?")["model"]
+    assert not model.startswith("gpt-4"), f"answered by {model}"
+
+
 @pytest.mark.parametrize("case", CASES, ids=[c["id"] for c in CASES])
 def test_guest_answer(case):
     until = case.get("valid_until")
     if until and datetime.date.today() > datetime.date.fromisoformat(until):
         pytest.skip(f"case expired on {until}; update or remove it")
 
+    for _ in range(case.get("repeat", 1)):
+        check(case)
+
+
+def check(case):
     data = ask(case["question"])
     answer = data["snippet"]
     a = _norm(answer)

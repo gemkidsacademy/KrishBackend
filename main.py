@@ -14,8 +14,7 @@ from sqlalchemy.orm import Session
 from fastapi import BackgroundTasks, Depends
 
 from langchain_core.documents import Document
-from tempfile import NamedTemporaryFile
-from fastapi.responses import FileResponse
+from fastapi.concurrency import run_in_threadpool
 
 import faiss
 from sendgrid import SendGridAPIClient
@@ -73,9 +72,11 @@ import numpy as np
 # FastAPI responses & middleware
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from auth import AuthMiddleware, issue_token, request_claims
+import ai_models
 import service_health
-from visitor_time import visitor_now
+import speech
+from auth import AuthMiddleware, issue_token, request_claims
+from visitor_time import date_rule, visitor_now
 from booklet_access import (
     ACCESS_DAYS,
     access_end,
@@ -143,6 +144,7 @@ otp_store = {}
 user_vectorstores_initialized = {} 
 
 MODEL_COST = {
+    "gpt-6-luna": {"input": 0.0001, "output": 0.0005},
     "gpt-4o-mini": {"input": 0.0015, "output": 0.002},  # USD per 1k tokens
     "gpt-4.1-mini": {"input": 0.0004, "output": 0.0016},
     "text-embedding-3-small": {"input": 0.0004, "output": 0},
@@ -1245,8 +1247,8 @@ def get_openai_usage(db: Session = Depends(get_db)):
 #   2. the shared Google Doc (env GUEST_EXTRA_CONTEXT_URL), e.g. what to bring.
 # The old Chatbot Settings passage (knowledge_base table) is no longer used here.
 # Model for guest answers; change in Railway without a code change.
-GUEST_CHAT_MODEL = os.getenv("GUEST_CHAT_MODEL", "gpt-4.1-mini")
-GUEST_FALLBACK_MODEL = "gpt-4o-mini"
+# If OpenAI refuses it, ai_models uses the current model instead.
+GUEST_CHAT_MODEL = os.getenv("GUEST_CHAT_MODEL") or ai_models.TEXT_MODEL
 GUEST_FALLBACK_REPLY = (
     "I don't have that information yet. Please call us on 1300 515 664 or email "
     "info@gemkidsacademy.com.au and our team will help."
@@ -1292,27 +1294,17 @@ Rules:
         for msg in request.context[-6:]:
             role = "assistant" if msg.role.lower() in ("assistant", "bot") else "user"
             messages.append({"role": role, "content": msg.content})
+        messages.append({"role": "system", "content": date_rule(visitor_now(request.time_zone))})
         messages.append({"role": "user", "content": request.query})
 
         print("[STEP] Sending to OpenAI API...")
-        used_model = GUEST_CHAT_MODEL
-        try:
-            response = openai_client.chat.completions.create(
-                model=used_model,
-                messages=messages,
-                temperature=0,
-            )
-        except Exception as model_error:
-            if used_model == GUEST_FALLBACK_MODEL:
-                raise
-            # A wrong or unsupported GUEST_CHAT_MODEL shouldn't take the chat down.
-            print(f"[WARN] {used_model} failed ({type(model_error).__name__}); retrying with {GUEST_FALLBACK_MODEL}")
-            used_model = GUEST_FALLBACK_MODEL
-            response = openai_client.chat.completions.create(
-                model=used_model,
-                messages=messages,
-                temperature=0,
-            )
+        response = ai_models.chat(
+            openai_client,
+            model=GUEST_CHAT_MODEL,
+            messages=messages,
+            temperature=0,
+        )
+        used_model = ai_models.model_used(response)
 
         gpt_answer = response.choices[0].message.content.strip()
 
@@ -3212,8 +3204,8 @@ def summarize_with_openai(snippet: str, query: str) -> str:
 
     Answer concisely what this PDF is about in the context of the question: '{query}'.
     """
-    response = openai_client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        openai_client,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.2
     )
@@ -3579,8 +3571,6 @@ def load_vectorstore_from_gcs(gcs_prefix: str, embeddings: OpenAIEmbeddings) -> 
     
 SIMILARITY_THRESHOLD = 0.40  # cosine similarity threshold (adjust as needed)
 TOP_K = 5  # max chunks per PDF
-REWRITER_MODEL = "gpt-4o-mini"
-ANSWER_MODEL = "gpt-4o-mini"
   # user_id -> list of messages
 GIST_MAX_LENGTH = 1000
 
@@ -3607,8 +3597,6 @@ def classify_query_type(
     Now takes PDF list into account.
     Logs OpenAI usage against the user_id if db session is provided.
     """
-    REWRITER_MODEL = "gpt-4o-mini"
-
     # Prepare a short summary of PDFs
     pdf_summary = "\n".join([f"- {pdf['name']}" for pdf in pdf_list[:50]])  # limit to 50 PDFs
 
@@ -3635,8 +3623,8 @@ Instructions:
 """
 
     print(f"[STEP] Sending classification request to OpenAI for user_id={user_id}")
-    response = openai_client.chat.completions.create(
-        model=REWRITER_MODEL,
+    response = ai_models.chat(
+        openai_client,
         messages=[{"role": "user", "content": prompt}],
         temperature=0
     )
@@ -3650,13 +3638,13 @@ Instructions:
         prompt_tokens = usage.prompt_tokens
         completion_tokens = usage.completion_tokens
 
-        call_cost = calculate_openai_cost(REWRITER_MODEL, prompt_tokens, completion_tokens, multiplier=1.0)
+        call_cost = calculate_openai_cost(ai_models.model_used(response), prompt_tokens, completion_tokens, multiplier=1.0)
         print(f"[INFO] OpenAI API cost for classification call: ${call_cost}")
 
         log_openai_usage(
             db=db,
             user_id=user_id,
-            model_name=REWRITER_MODEL,
+            model_name=ai_models.model_used(response),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cost_usd=call_cost
@@ -3775,8 +3763,8 @@ def is_pdf_request(
     )
 
     try:
-        response = openai_client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            openai_client,
             messages=[{"role": "user", "content": prompt}],
             temperature=0
         )
@@ -3788,13 +3776,13 @@ def is_pdf_request(
                 completion_tokens = usage.completion_tokens
 
                 call_cost = calculate_openai_cost(
-                    "gpt-4o-mini", prompt_tokens, completion_tokens, multiplier=1.0
+                    ai_models.model_used(response), prompt_tokens, completion_tokens, multiplier=1.0
                 )
 
                 log_openai_usage(
                     db=db,
                     user_id=user_id,
-                    model_name="gpt-4o-mini",
+                    model_name=ai_models.model_used(response),
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     cost_usd=call_cost
@@ -3863,8 +3851,8 @@ def is_educational_query_openai(query: str, user_id: str, db: Session) -> bool:
     )
 
     # -------------------- Call OpenAI --------------------
-    response = openai_client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        openai_client,
         messages=[{"role": "user", "content": prompt}],
         temperature=0
     )
@@ -3879,7 +3867,7 @@ def is_educational_query_openai(query: str, user_id: str, db: Session) -> bool:
         completion_tokens = getattr(usage, "completion_tokens", 0)
 
         call_cost = calculate_openai_cost(
-            model_name="gpt-4o-mini",
+            model_name=ai_models.model_used(response),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             multiplier=1.0
@@ -3890,7 +3878,7 @@ def is_educational_query_openai(query: str, user_id: str, db: Session) -> bool:
         log_openai_usage(
             db=db,
             user_id=user_id,
-            model_name="gpt-4o-mini",
+            model_name=ai_models.model_used(response),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cost_usd=call_cost
@@ -5859,54 +5847,6 @@ async def chatbot_audio(
     request: AudioRequest,
     db: Session = Depends(get_db)
 ):
-    message = (
-        db.query(ChatbotMessage)
-        .filter(ChatbotMessage.id == request.message_id)
-        .first()
-    )
-
-    if not message:
-        raise HTTPException(
-            status_code=404,
-            detail="Message not found."
-        )
-
-    text = strip_markdown(message.message_text)
-
-    print("\n========== AUDIO REQUEST ==========")
-    print(f"Message ID : {message.id}")
-    print(f"Characters : {len(text)}")
-    print("===================================\n")
-
-    try:
-
-        with NamedTemporaryFile(delete=False, suffix=".mp3") as temp_file:
-
-            openai_client.audio.speech.create(
-                model="gpt-4o-mini-tts",
-                voice="alloy",
-                input=text
-            ).stream_to_file(temp_file.name)
-
-            return FileResponse(
-                temp_file.name,
-                media_type="audio/mpeg",
-                filename="response.mp3"
-            )
-
-    except Exception as e:
-
-        print(e)
-
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to generate audio."
-        )
-@app.post("/chatbot/audio")
-async def chatbot_audio(
-    request: AudioRequest,
-    db: Session = Depends(get_db)
-):
     """
     Generate speech for an existing chatbot message.
     """
@@ -5932,13 +5872,7 @@ async def chatbot_audio(
 
     try:
 
-        speech_response = openai_client.audio.speech.create(
-            model="gpt-4o-mini-tts",
-            voice="alloy",
-            input=text
-        )
-
-        audio_bytes = speech_response.read()
+        audio_bytes = await run_in_threadpool(speech.read_aloud, openai_client, text)
 
         return StreamingResponse(
             BytesIO(audio_bytes),
@@ -6033,8 +5967,8 @@ def answer_what_is_covered(
         overview = booklet_overview([
             (shown_name(booklet), by_booklet[booklet["id"]]) for booklet in readable
         ])
-        response = openai_client.chat.completions.create(
-            model=ANSWER_MODEL,
+        response = ai_models.chat(
+            openai_client,
             messages=[{"role": "user", "content": f"""
 You are an educational assistant for {audience}.
 
@@ -6058,8 +5992,8 @@ booklets cover. {OVERVIEW_DETAIL.get(reasoning, OVERVIEW_DETAIL["simple"])}
         try:
             tokens = (response.usage.prompt_tokens, response.usage.completion_tokens)
             log_openai_usage(
-                db, user_id, ANSWER_MODEL, *tokens,
-                calculate_openai_cost(ANSWER_MODEL, *tokens)
+                db, user_id, ai_models.model_used(response), *tokens,
+                calculate_openai_cost(ai_models.model_used(response), *tokens)
             )
         except Exception as e:
             print(f"[ERROR] Failed to record OpenAI usage: {type(e).__name__}")
@@ -7161,11 +7095,11 @@ async def search_pdfs(
     # ------------------ Step 6: Call GPT ------------------
     print("\n==================== OPENAI REQUEST START ====================")
     print(f"[INFO] User ID      : {user_id}")
-    print(f"[INFO] Model        : {ANSWER_MODEL}")
+    print(f"[INFO] Model        : {ai_models.TEXT_MODEL}")
     print(f"[INFO] Sending request to OpenAI...")
 
-    answer_response = openai_client.chat.completions.create(
-        model=ANSWER_MODEL,
+    answer_response = ai_models.chat(
+        openai_client,
         messages=[{"role": "user", "content": gpt_prompt}],
         temperature=0.2
     )
@@ -7173,6 +7107,7 @@ async def search_pdfs(
     print("[INFO] OpenAI response received.")
 
     # ------------------ Step 6.1: Log OpenAI Usage ------------------
+    answer_model = ai_models.model_used(answer_response)
     try:
         usage = answer_response.usage
 
@@ -7187,6 +7122,10 @@ async def search_pdfs(
         # Update these values if OpenAI changes pricing.
         # --------------------------------------------------------
         MODEL_PRICING = {
+            "gpt-6-luna": {
+                "input": 0.10 / 1_000_000,
+                "output": 0.50 / 1_000_000,
+            },
             "gpt-4.1-mini": {
                 "input": 0.40 / 1_000_000,
                 "output": 1.60 / 1_000_000,
@@ -7205,10 +7144,10 @@ async def search_pdfs(
             },
         }
 
-        pricing = MODEL_PRICING.get(ANSWER_MODEL)
+        pricing = MODEL_PRICING.get(answer_model)
 
         if pricing is None:
-            print(f"[WARNING] No pricing configured for model '{ANSWER_MODEL}'. Cost will be saved as $0.00")
+            print(f"[WARNING] No pricing configured for model '{answer_model}'. Cost will be saved as $0.00")
             input_price = 0.0
             output_price = 0.0
         else:
@@ -7222,7 +7161,7 @@ async def search_pdfs(
 
         print("\n==================== OPENAI USAGE ====================")
         print(f"[INFO] User ID             : {user_id}")
-        print(f"[INFO] Model               : {ANSWER_MODEL}")
+        print(f"[INFO] Model               : {answer_model}")
         print(f"[INFO] Prompt Tokens       : {prompt_tokens}")
         print(f"[INFO] Completion Tokens   : {completion_tokens}")
         print(f"[INFO] Total Tokens        : {total_tokens}")
@@ -7232,7 +7171,7 @@ async def search_pdfs(
 
         usage_log = OpenAIUsageLog(
             user_id=user_id,
-            model_name=ANSWER_MODEL,
+            model_name=answer_model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cost_usd=cost,
@@ -7248,7 +7187,7 @@ async def search_pdfs(
         print("\n==================== OPENAI USAGE ERROR ====================")
         print(f"[ERROR] Failed to record OpenAI usage.")
         print(f"[ERROR] User ID : {user_id}")
-        print(f"[ERROR] Model   : {ANSWER_MODEL}")
+        print(f"[ERROR] Model   : {answer_model}")
         print(f"[ERROR] Reason  : {str(e)}")
         print("===========================================================\n")
     answer_text = answer_response.choices[0].message.content.strip()
