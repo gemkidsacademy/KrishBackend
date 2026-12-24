@@ -152,7 +152,7 @@ def version_in_use(package):
 def software():
     return {
         "python": ".".join(str(part) for part in sys.version_info[:3]),
-        "langchain": version_in_use("langchain"),
+        "langchain": version_in_use("langchain_core"),
     }
 
 
