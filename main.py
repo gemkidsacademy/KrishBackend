@@ -77,6 +77,7 @@ import service_health
 import speech
 from auth import AuthMiddleware, issue_token, request_claims
 from visitor_time import date_rule, visitor_now
+from centre_place import centre_place
 from booklet_access import (
     ACCESS_DAYS,
     access_end,
@@ -5845,6 +5846,39 @@ def strip_markdown(text: str) -> str:
 
     return text.strip()
 
+def place_for_centre(db: Session, center_code: Optional[str]) -> tuple:
+    """Country and state for a chat. The one franchise location is the backup
+    for a centre that isn't known."""
+    try:
+        # A savepoint, so an error here can't undo the chat's unsaved changes
+        with db.begin_nested():
+            centre = db.execute(text(
+                "SELECT time_zone, address FROM centers WHERE center_code = :code"
+            ), {"code": center_code}).first()
+        place = centre and centre_place(centre.time_zone, centre.address)
+        if place:
+            return place
+    except Exception as error:
+        print(f"[CENTRE] Place not found ({type(error).__name__})")
+    row = db.query(FranchiseLocation).first()
+    return (row.country or "", row.state or "") if row else ("", "")
+
+
+def conversation_time_zone(db: Session, conversation_id: int) -> Optional[str]:
+    """The time zone of the centre this chat belongs to. The main backend keeps
+    the centers table; reading aloud must still work without it."""
+    try:
+        return db.execute(text(
+            "SELECT c.time_zone FROM centers c "
+            "JOIN chatbot_conversations v ON v.center_code = c.center_code "
+            "WHERE v.id = :id"
+        ), {"id": conversation_id}).scalar()
+    except Exception as error:
+        db.rollback()
+        print(f"[SPEECH] Centre time zone not found ({type(error).__name__})")
+        return None
+
+
 @app.get("/api/read-aloud/status")
 def read_aloud_status():
     """Whether the Google voice is set up. False means OpenAI is reading."""
@@ -5881,7 +5915,10 @@ async def chatbot_audio(
 
     try:
 
-        audio_bytes = await run_in_threadpool(speech.read_aloud, google_speech, openai_client, text)
+        accent = speech.accent_for(conversation_time_zone(db, message.conversation_id))
+        audio_bytes = await run_in_threadpool(
+            speech.read_aloud, google_speech, openai_client, text, accent
+        )
 
         return StreamingResponse(
             BytesIO(audio_bytes),
@@ -6890,20 +6927,10 @@ async def search_pdfs(
 #- If the user asks for a resource mentioned but not provided, say you do not have access.
 ##- Prepend "[GPT answer]" if relying on your own understanding.
 #"""
-    row = db.execute(select(FranchiseLocation)).scalar_one_or_none()
-
-    country = ""
-    state = ""
-
-    if row:
-        country = row.country or ""
-        state = row.state or ""
-        print(f"Country: {country}, State: {state}")
-    else:
-        print("No row found in FranchiseLocation table.")
+    country, region = place_for_centre(db, student.center_code)
     if page_context:
         gpt_prompt = f"""
-        You are an educational assistant for {audience}, located in {country} {state}.
+        You are an educational assistant for {audience}, located in {country} {region}. Use the spelling and units used there.
 
         Conversation History:
         {conversation_history}
@@ -6983,7 +7010,7 @@ async def search_pdfs(
 
     elif use_gpt_only or not top_chunks:
         gpt_prompt = f"""
-        You are an educational assistant for {audience}, located in {country} {state}.
+        You are an educational assistant for {audience}, located in {country} {region}. Use the spelling and units used there.
 
         Conversation History:
         {conversation_history}
@@ -7013,7 +7040,7 @@ async def search_pdfs(
         """
     else:
         gpt_prompt = f"""
-    You are an educational assistant for {audience}, located in {country} {state}.
+    You are an educational assistant for {audience}, located in {country} {region}. Use the spelling and units used there.
 
     Conversation History:
     {conversation_history}

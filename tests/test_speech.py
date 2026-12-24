@@ -101,7 +101,23 @@ def test_openai_reads_if_google_is_unreachable():
 
 def test_status_says_when_the_google_api_is_turned_off():
     assert speech.google_status(google(403)) == {"ready": False, "problem": "SERVICE_DISABLED"}
-    ready = google(body={"voices": [{"name": speech.GOOGLE_VOICE}]})
-    assert speech.google_status(ready) == {"ready": True, "voice": speech.GOOGLE_VOICE}
+    voices = ["en-AU-Chirp3-HD-Aoede", "en-US-Chirp3-HD-Aoede"]
+    ready = google(body={"voices": [{"name": name} for name in voices]})
+    assert speech.google_status(ready) == {"ready": True, "voices": voices}
+    one = google(body={"voices": [{"name": voices[0]}]})
+    assert speech.google_status(one)["voices"] == voices[1:]
     assert speech.google_status(google(body={"voices": []}))["problem"] == "voice not found"
     assert speech.google_status(google(502, body=[]))["problem"] == "HTTP 502"
+
+
+@pytest.mark.parametrize("time_zone,accent", [
+    ("America/Chicago", "en-US"),  # Dallas
+    ("Australia/Sydney", "en-AU"),
+    ("Australia/Melbourne", "en-AU"),
+    (None, "en-AU"),
+])
+def test_the_accent_follows_the_centre(time_zone, accent):
+    voice = google()
+    speech.read_aloud(voice, client(), TEXT, speech.accent_for(time_zone))
+    assert voice.post.call_args.kwargs["json"]["voice"] == {
+        "languageCode": accent, "name": f"{accent}-Chirp3-HD-Aoede"}
