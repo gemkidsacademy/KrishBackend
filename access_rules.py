@@ -80,12 +80,13 @@ async def _request_fields(request: Request) -> list:
 
 
 def own_students(db, claims, Student) -> list:
-    """The students of a signed-in family: the student, or a parent's children."""
+    """The active students of a signed-in family: the student, or a parent's children."""
     column = {"student": Student.student_id, "parent": Student.parent_email}.get(
         (claims or {}).get("kind"))
     if column is None:
         return []
-    return db.query(Student).filter(func.lower(column) == _tidy(claims["sub"])).all()
+    return db.query(Student).filter(
+        func.lower(column) == _tidy(claims["sub"]), Student.is_active.is_(True)).all()
 
 
 def chatting_student(db, claims, name: str, Student):
@@ -97,7 +98,7 @@ def chatting_student(db, claims, name: str, Student):
         return (named or mine)[0] if named or len(mine) == 1 else None
     if (claims or {}).get("kind") in ("student", "parent") and auth_mode() == "enforce":
         return None
-    found = db.query(Student).filter(Student.name == name)
+    found = db.query(Student).filter(Student.name == name, Student.is_active.is_(True))
     if (claims or {}).get("kind") in ("admin", "teacher") and claims.get("role") != "SUPER_ADMIN":
         found = found.filter(Student.center_code == claims.get("center_code"))
     return found.first()
@@ -130,6 +131,8 @@ def create_access_check(open_session: Callable, models: dict):
                 asked_for |= chat_owners(db, _named(fields, "message_id"))
             if family:
                 mine = {_tidy(student.student_id) for student in own_students(db, claims, Student)}
+                if not mine:
+                    raise NotAllowed("no active student")
                 if asked_for - mine:
                     raise NotAllowed("another student")
                 return

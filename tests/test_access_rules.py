@@ -176,3 +176,36 @@ def test_a_code_stops_working_after_a_few_wrong_tries(main, client, db, mode, ca
     new_code()
     assert enter("123456") == 200
     assert "123456" not in capsys.readouterr().out
+
+
+def test_inactive_students_and_their_parents_cannot_log_in(main, client, db, mode):
+    from access_rules import chatting_student
+
+    before = families()
+    db.query(main.Student).filter_by(student_id=AMY).update({"is_active": False})
+    db.commit()
+    with mock.patch.object(main, "send_otp_email") as send:
+        assert client.post("/send-otp", json={"email": parent_of(AMY)}).status_code == 404
+    send.assert_not_called()
+    response = client.post(
+        "/login-GemKidsAcademyChatbot", json={"student_id": AMY, "password": "x"})
+    assert (response.status_code, response.json()["detail"]) == (401, main.NO_LONGER_ACTIVE)
+    # A login from before no longer opens the chat.
+    assert chatting_student(
+        db, {"kind": "student", "sub": AMY}, f"{AMY} Name", main.Student) is None
+    for headers in before:
+        response = client.get(
+            "/student-pdf-search", params={"student_id": AMY, "file_id": "1", "query": "x"},
+            headers=headers)
+        assert refused(response) is (mode == "enforce")
+
+
+def test_a_parent_with_another_active_child_still_logs_in(main, client, db, mode):
+    email = parent_of(AMY)
+    db.query(main.Student).filter_by(student_id=AMY).update({"is_active": False})
+    db.query(main.Student).filter_by(student_id=BEN).update({"parent_email": email})
+    db.commit()
+    with mock.patch.object(main, "send_otp_email"), \
+            mock.patch.object(main, "generate_otp", return_value=123456):
+        assert client.post("/send-otp", json={"email": email}).status_code == 200
+    assert client.post("/verify-otp", json={"email": email, "otp": "123456"}).status_code == 200

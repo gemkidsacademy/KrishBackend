@@ -618,6 +618,16 @@ class Student(Base):
         String,
         nullable=False
     )
+    is_active = Column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="true"
+    )
+
+
+# Said to a student marked inactive, and to a parent whose children all are.
+NO_LONGER_ACTIVE = "This account is no longer active. Please contact your centre."
 
 
 class KnowledgeBaseResponse(BaseModel):
@@ -1610,6 +1620,7 @@ def send_otp_endpoint(
         student = (
             db.query(Student)
             .filter(func.lower(Student.parent_email) == email)
+            .order_by(Student.is_active.desc())
             .first()
         )
 
@@ -1619,6 +1630,9 @@ def send_otp_endpoint(
                 status_code=404,
                 detail="Email not found"
             )
+
+        if not student.is_active:
+            raise HTTPException(status_code=404, detail=NO_LONGER_ACTIVE)
 
         print(f"[DEBUG] Found student '{student.name}' with parent email {student.parent_email}")
 
@@ -2022,6 +2036,7 @@ def verify_otp(
         student = (
             db.query(Student)
             .filter(Student.parent_email == email)
+            .order_by(Student.is_active.desc())
             .first()
         )
 
@@ -2031,6 +2046,9 @@ def verify_otp(
                 status_code=404,
                 detail="User not found"
             )
+
+        if not student.is_active:
+            raise HTTPException(status_code=404, detail=NO_LONGER_ACTIVE)
 
     # --------------------------------------------------
     # Retrieve OTP record
@@ -2235,6 +2253,9 @@ def login(
             status_code=401,
             detail="Invalid ID or password"
         )
+
+    if not student.is_active:
+        raise HTTPException(status_code=401, detail=NO_LONGER_ACTIVE)
 
     print(f"[INFO] Student '{student.name}' logged in")
 
