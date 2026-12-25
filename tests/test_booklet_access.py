@@ -11,16 +11,20 @@ from booklet_access import (
     access_has_ended,
     access_is_open,
     all_term_booklets,
+    booklet_folders,
     asks_what_is_covered,
     booklet_overview,
     booklets_for_page,
     booklets_for_question,
     booklets_for_request,
+    booklets_in_folders,
     current_term_booklets,
     find_term_folders,
+    main_folders,
     match_chunks_to_booklets,
     names_a_booklet,
     names_another_term,
+    split_state,
     teacher_booklets_for_question,
     teacher_booklets_for_request,
     wants_page_explained,
@@ -415,3 +419,117 @@ def test_the_open_page_is_saved_between_messages():
     source = search_source()
     assert "state = dict(conversation.conversation_state)" in source
     assert "conversation.conversation_state = state\n" not in source
+
+
+def test_admins_see_which_class_and_year_folders_exist():
+    folders = FOLDERS + [{"id": "f2", "name": " Year 2 ", "parents": ["f"]}]
+    assert booklet_folders(folders, "root") == [
+        {"program": "Foundational", "year": "Year 1", "terms": ["Term 3", "Term 4"]},
+        {"program": "Foundational", "year": "Year 2", "terms": []},
+        {"program": "Selective", "year": "Year 5", "terms": ["Term 4"]},
+        {"program": "Selective Writing", "year": "Year 5", "terms": ["Term 4"]},
+    ]
+
+
+def test_only_a_centre_admin_may_list_the_folders():
+    source = MAIN.read_text(encoding="utf-8")
+    endpoint = source.split("def list_booklet_folders(")[1].split("@app.")[0]
+    assert endpoint.index("get_logged_in_centre_admin(request, db)") < endpoint.index("list_drive_items(")
+
+
+# Gem, 25 Dec 2026: states share their country's main folder. "Selective-VIC"
+# and "Year 3-VIC" are Victoria's own, and it uses the plain folder otherwise.
+STATE_FOLDERS = [
+    {"id": i, "name": n, "parents": [p]} for i, n, p in [
+        ("s", "Selective", "root"), ("sv", "Selective-VIC", "root"),
+        ("f", "Foundational", "root"), ("ov", "Olympiad - vic", "root"),
+        ("s5", "Year 5", "s"), ("s5t1", "Term 1", "s5"), ("s5t2", "Term 2", "s5"),
+        ("sv5", "Year 5", "sv"), ("sv5t1", "Term 1", "sv5"), ("sv5t2", "Term 2", "sv5"),
+        ("f3", "Year 3", "f"), ("f3t1", "Term 1", "f3"),
+        ("f3v", "Year 3-VIC", "f"), ("f3vt1", "Term 1", "f3v"),
+        ("o4", "Year 4", "ov"), ("o4t1", "Term 1", "o4"),
+    ]
+]
+# Victoria's Selective Term 2 folder is made, but still empty.
+STATE_FILES = [
+    {"id": f"{folder}w1", "name": "Week 1.pdf", "mimeType": "application/pdf", "parents": [folder]}
+    for folder in ("s5t1", "s5t2", "sv5t1", "f3t1", "f3vt1", "o4t1")
+]
+
+
+def student_ids(state, class_name, year):
+    terms, _ = find_term_folders(
+        lambda parent: [f for f in STATE_FOLDERS if parent in f["parents"]],
+        "root", [class_name], year, "term 1", state,
+    )
+    files = [f for f in STATE_FILES if f["parents"][0] in terms]
+    booklets, passed_over = booklets_in_folders(files, terms)
+    assert all(b["term"] in ("term 1", "term 2") for b in booklets)
+    return {b["id"] for b in booklets}, passed_over
+
+
+@pytest.mark.parametrize("state, class_name, year, wanted, passed_over", [
+    ("VIC", "selective", "year 5", {"sv5t1w1", "s5t2w1"}, {"s5t1w1"}),
+    ("NSW", "selective", "year 5", {"s5t1w1", "s5t2w1"}, set()),
+    ("", "selective", "year 5", {"s5t1w1", "s5t2w1"}, set()),
+    ("VIC", "foundational", "year 3", {"f3vt1w1"}, {"f3t1w1"}),
+    ("NSW", "foundational", "year 3", {"f3t1w1"}, set()),
+    # A class that only Victoria has, typed with or without its state
+    ("VIC", "olympiad", "year 4", {"o4t1w1"}, set()),
+    ("VIC", "olympiad-vic", "year 4", {"o4t1w1"}, set()),
+    ("NSW", "olympiad", "year 4", set(), set()),
+])
+def test_students_get_their_states_folder_first(state, class_name, year, wanted, passed_over):
+    assert student_ids(state, class_name, year) == (wanted, passed_over)
+
+
+@pytest.mark.parametrize("state, wanted", [
+    ("VIC", {"sv5t1w1", "s5t2w1", "f3vt1w1", "o4t1w1"}),
+    ("NSW", {"s5t1w1", "s5t2w1", "f3t1w1"}),
+])
+def test_teachers_get_their_states_folder_first(state, wanted):
+    booklets = all_term_booklets(STATE_FOLDERS, STATE_FILES, "root", state)
+    assert {b["id"] for b in booklets} == wanted
+    # Only the plain names are ever shown.
+    assert not any("vic" in (b["label"] + b["class"] + b["year"]).lower() for b in booklets)
+
+
+def test_admins_see_their_own_states_folders_under_the_plain_name():
+    def names(state):
+        return [(f["program"], f["year"], f["terms"])
+                for f in booklet_folders(STATE_FOLDERS, "root", state)]
+
+    shared = [("Selective", "Year 5", ["Term 1", "Term 2"]), ("Foundational", "Year 3", ["Term 1"])]
+    assert names("NSW") == shared
+    assert names("VIC") == shared + [("Olympiad", "Year 4", ["Term 1"])]
+
+
+def test_a_country_without_a_main_folder_has_no_booklets():
+    # Never another country's.
+    assert find_term_folders(FakeDrive(), None, ["foundational"], "year 1", "term 4") == ({}, None)
+    assert all_term_booklets(FOLDERS, FILES, None) == []
+    assert booklet_folders(FOLDERS, None) == []
+
+
+def test_main_folders_come_from_settings():
+    link = "https://drive.google.com/drive/folders/1AbC-dEf_123456?usp=sharing"
+    settings = {"BOOKLETS_FOLDER_US": link, "BOOKLETS_FOLDER_NZ": "", "PATH": "/usr/bin"}
+    assert main_folders(settings, "aussie") == {"AU": "aussie", "US": "1AbC-dEf_123456"}
+    assert main_folders({"BOOKLETS_FOLDER_US": "1AbC-dEf_123456"}, "a")["US"] == "1AbC-dEf_123456"
+
+
+@pytest.mark.parametrize("name, wanted", [
+    ("Selective-VIC", ("Selective", "VIC")),
+    (" Year 3 - vic ", ("Year 3", "VIC")),
+    ("Year 3", ("Year 3", "")),
+    ("One-to-one", ("One-to-one", "")),
+    ("Pre-K", ("Pre-K", "")),
+])
+def test_state_at_the_end_of_a_folder_name(name, wanted):
+    assert split_state(name) == wanted
+
+
+def test_another_states_booklet_with_the_same_name_is_not_used():
+    # Victoria's booklet has not been read yet, so only New South Wales' is there.
+    chunks = [chunk("nsw-file", "Y1 Term 4.pdf")]
+    assert match_chunks_to_booklets(chunks, [TERM_4], str.lower, {"nsw-file"}) == {}

@@ -6,7 +6,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from centre_place import centre_place  # noqa: E402
+from centre_place import centre_codes, centre_place  # noqa: E402
 
 
 @pytest.mark.parametrize("time_zone,address,expected", [
@@ -37,3 +37,16 @@ def test_every_answer_prompt_uses_the_centres_place():
     assert "country, region = place_for_centre(db, student.center_code)" in source
     assert source.count("located in {country} {region}. Use the spelling and units used there.") == 3
     assert "{country} {state}" not in source
+
+
+@pytest.mark.parametrize("time_zone,address,expected", [
+    ("Australia/Sydney", "Marsden Park NSW 2765", ("AU", "NSW")),
+    ("Australia/Sydney", "Bentleigh East, Victoria", ("AU", "VIC")),
+    ("Australia/Perth", None, ("AU", "WA")),
+    ("America/Chicago", "Frisco, TX 75035", ("US", "TX")),
+    ("America/Chicago", "13113 Main St", ("US", "")),
+    ("Pacific/Auckland", "1 Queen St", ("NZ", "")),
+    (None, "Frisco, TX 75035", None),
+])
+def test_short_codes_of_a_centre(time_zone, address, expected):
+    assert centre_codes(time_zone, address) == expected

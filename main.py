@@ -77,20 +77,23 @@ import service_health
 import speech
 from auth import AuthMiddleware, issue_token, request_claims
 from visitor_time import date_rule, visitor_now
-from centre_place import centre_place
+from centre_place import centre_codes, centre_place
 from booklet_access import (
     ACCESS_DAYS,
     access_end,
     access_has_ended,
     access_is_open,
     all_term_booklets,
+    booklet_folders,
     asks_what_is_covered,
     booklet_overview,
     booklets_for_page,
     booklets_for_question,
     booklets_for_request,
+    booklets_in_folders,
     current_term_booklets,
     find_term_folders,
+    main_folders,
     match_chunks_to_booklets,
     names_a_booklet,
     names_a_term,
@@ -248,6 +251,8 @@ drive_service = build("drive", "v3", credentials=creds)
 
 DEMO_FOLDER_ID = "1EweJn82tRvVD5DlHwdPKzc_uppXU5LKH"
 #DEMO_FOLDER_ID = "1JtdWccudKKB_5GJqcaHv5HBy77fg_eRZ" (test folder) 
+# One main booklet folder per country. DEMO_FOLDER_ID is Australia's.
+MAIN_FOLDERS = main_folders(os.environ, DEMO_FOLDER_ID)
 
 
 
@@ -2657,12 +2662,11 @@ def log_drive_folder_hierarchy(root_folder_id: str):
 
 log_drive_folder_hierarchy(DEMO_FOLDER_ID)
 
-def give_drive_access(file_id: str, emails: str, role: str = "reader", db: Session = None):
+def give_drive_access(emails: str, role: str = "reader", db: Session = None):
     """
-    Grants Google Drive access to a specific Year/Term folder:
-      Root Folder → Year Folder → Term Folder
+    Shares the current term's booklet folder with a student's parent:
+      Country folder → Class → Year → Term
 
-    :param file_id: Root Drive folder ID (e.g., GEM_AI_ROOT_FOLDER)
     :param emails: Comma-separated list of emails
     :param role: Drive permission role ('reader' or 'writer')
     :param db: SQLAlchemy Session
@@ -2736,44 +2740,7 @@ def give_drive_access(file_id: str, emails: str, role: str = "reader", db: Sessi
             return []
 
     # -------------------------
-    # 1. Fetch Class folders under root
-    # -------------------------
-    class_folders = get_subfolders(file_id)
-    print(f"DEBUG: Found Class folders: {[f['name'] for f in class_folders]}")
-
-    # -------------------------
-    # 2. Build Class → Year → Term → folderId map
-    # -------------------------
-    folder_map = {}
-
-    for class_folder in class_folders:
-        class_name = class_folder["name"].strip().lower()
-        class_id = class_folder["id"]
-
-        year_folders = get_subfolders(class_id)
-
-        folder_map[class_name] = {}
-
-        for year_folder in year_folders:
-            year_name = year_folder["name"].strip().lower()
-            year_id = year_folder["id"]
-
-            term_folders = get_subfolders(year_id)
-
-            folder_map[class_name][year_name] = {
-                term["name"].strip().lower(): term["id"]
-                for term in term_folders
-            }
-
-    print("DEBUG: Folder map:")
-    for class_name, years in folder_map.items():
-        print(f"  CLASS: {class_name}")
-        for year_name, terms in years.items():
-            print(f"    YEAR: {year_name}")
-            print(f"      TERMS: {list(terms.keys())}")
-
-    # -------------------------
-    # 3. Grant access
+    # Grant access
     # -------------------------
     for student in students:
 
@@ -2800,32 +2767,15 @@ def give_drive_access(file_id: str, emails: str, role: str = "reader", db: Sessi
 
         for class_key in student_classes:
 
-            # Check Class folder exists
-            if class_key not in folder_map:
-                print(
-                    f"WARNING: Class folder '{class_key}' not found in Drive. "
-                    f"Available class folders: {list(folder_map.keys())}"
-                )
+            root_id, state = booklet_place(student.center_code, db)
+            term_folders, _ = find_term_folders(
+                get_subfolders, root_id, [class_key], student_year, current_term, state
+            )
+            folder_id_to_share = next(
+                (folder for folder, term in term_folders.items() if term == current_term), None
+            )
+            if not folder_id_to_share:
                 continue
-
-            # Check Year folder exists under class
-            if student_year not in folder_map[class_key]:
-                print(
-                    f"WARNING: Year folder '{student_year}' not found under Class '{class_key}'. "
-                    f"Available years: {list(folder_map[class_key].keys())}"
-                )
-                continue
-
-            # Check Term folder exists under class/year
-            if current_term not in folder_map[class_key][student_year]:
-                print(
-                    f"WARNING: Term '{current_term}' not found under "
-                    f"Class '{class_key}' → Year '{student_year}'."
-                )
-                continue
-
-            # Final target folder
-            folder_id_to_share = folder_map[class_key][student_year][current_term]
 
             print(f"DRIVE URL: https://drive.google.com/drive/folders/{folder_id_to_share}")
             print(
@@ -2984,7 +2934,6 @@ def add_user(user_request: AddUserRequest, db: Session = Depends(get_db)):
 
     try:
         give_drive_access(
-            DEMO_FOLDER_ID,
             user_request.email,
             role="reader",
             db=db
@@ -3197,6 +3146,15 @@ def list_pdfs(folder_id, path=""):
     return results
 
 
+def list_booklet_pdfs():
+    """The PDFs of every country. Australia's paths have no country in front,
+    because the search data that is already stored is filed under them."""
+    return [
+        pdf for country, folder_id in MAIN_FOLDERS.items()
+        for pdf in list_pdfs(folder_id, "" if country == "AU" else country)
+    ]
+
+
 
 
     
@@ -3377,7 +3335,7 @@ def fix_missing_pdf_links(db: Session = Depends(get_db)):
             return {"message": "No missing pdf_link found. All good!"}
 
         # -------------------- Step 2: Fetch correct pdf_link from Google Drive --------------------
-        all_pdfs = list_pdfs(DEMO_FOLDER_ID)  # returns list of {name, path, webViewLink, ...}
+        all_pdfs = list_booklet_pdfs()  # returns list of {name, path, webViewLink, ...}
         pdf_link_map = {pdf["name"]: pdf.get("webViewLink", "") for pdf in all_pdfs}
 
         # -------------------- Step 3: Update embeddings --------------------
@@ -4103,6 +4061,33 @@ def set_cached_allowed_pdfs(student_id: str, data: dict):
         "cached_at": time.time()
     }
 
+def centre_zone_and_address(db: Session, center_code: Optional[str]) -> tuple:
+    try:
+        # A savepoint, so an error here can't undo the caller's unsaved changes
+        with db.begin_nested():
+            centre = db.execute(text(
+                "SELECT time_zone, address FROM centers WHERE center_code = :code"
+            ), {"code": center_code}).first()
+        if centre:
+            return centre.time_zone, centre.address
+    except Exception as error:
+        print(f"[CENTRE] Place not found ({type(error).__name__})")
+    return None, None
+
+
+def booklet_place(center_code: Optional[str], db: Session) -> tuple:
+    """The main folder and the state whose booklets a centre uses.
+
+    The folder is None for a country without one: its students must not get
+    another country's booklets. A centre whose place isn't known counts as
+    Australian, with no state.
+    """
+    country, state = centre_codes(*centre_zone_and_address(db, center_code)) or ("AU", "")
+    if country not in MAIN_FOLDERS:
+        print(f"WARNING: BOOKLETS_FOLDER_{country} is not set, so '{center_code}' has no booklets.")
+    return MAIN_FOLDERS.get(country), state
+
+
 def get_allowed_pdfs_for_student(student_id: str, db: Session):
     """
     Returns the PDFs a student may open ("files") and the PDFs the chatbot
@@ -4236,12 +4221,14 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
     # -------------------------
     # 5. Resolve allowed folders: Class -> Year -> every Term
     # -------------------------
+    root_id, state = booklet_place(center_code, db)
     term_folders, resolved_class = find_term_folders(
         get_subfolders,
-        DEMO_FOLDER_ID,
+        root_id,
         student_classes,
         student_year,
-        current_term
+        current_term,
+        state
     )
 
     if not term_folders:
@@ -4262,7 +4249,7 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
         in_term_folders = " or ".join(
             f"'{folder_id}' in parents" for folder_id in term_folders
         )
-        pdf_files = []
+        found_files = []
         page_token = None
         while True:
             response = drive_service.files().list(
@@ -4278,17 +4265,7 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
                 pageToken=page_token
             ).execute()
 
-            for pdf in response.get("files", []):
-                folder_id = next(
-                    p for p in pdf["parents"] if p in term_folders
-                )
-                pdf_files.append({
-                    "id": pdf["id"],
-                    "name": pdf["name"],
-                    "mimeType": pdf["mimeType"],
-                    "term": term_folders[folder_id]
-                })
-
+            found_files.extend(response.get("files", []))
             page_token = response.get("nextPageToken")
             if not page_token:
                 break
@@ -4298,6 +4275,8 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
         print(str(e))
         print("========== GET ALLOWED PDFS END ==========\n")
         return None
+
+    pdf_files, other_ids = booklets_in_folders(found_files, term_folders)
 
     print("DEBUG: PDFs found in allowed folders:")
     if not pdf_files:
@@ -4316,7 +4295,8 @@ def get_allowed_pdfs_for_student(student_id: str, db: Session):
         "student_year": student.student_year,
         "current_term": current_term_record.term_name,
         "files": current_term_booklets(pdf_files, current_term),
-        "answer_files": pdf_files
+        "answer_files": pdf_files,
+        "other_ids": other_ids
     }
 
     # ------------------------------------------------
@@ -4383,19 +4363,20 @@ def get_booklets_for_teacher(teacher, db: Session):
     Every term may be explained. The current term may be opened, and so may a
     booklet that a centre admin has given this teacher access to.
     """
-    booklets = TEACHER_BOOKLETS_CACHE.get("all")
-    if booklets is None:
+    drive_items = TEACHER_BOOKLETS_CACHE.get("all")
+    if drive_items is None:
         try:
-            booklets = all_term_booklets(
+            drive_items = (
                 list_drive_items("application/vnd.google-apps.folder"),
-                list_drive_items("application/pdf"),
-                DEMO_FOLDER_ID
+                list_drive_items("application/pdf")
             )
         except HttpError as e:
             print(f"ERROR: Failed to list booklets for a teacher: {e}")
             return None
-        TEACHER_BOOKLETS_CACHE["all"] = booklets
+        TEACHER_BOOKLETS_CACHE["all"] = drive_items
 
+    folders, files = drive_items
+    booklets = all_term_booklets(folders, files, *booklet_place(teacher.center_code, db))
     term = (
         db.query(CurrentTerm)
         .filter(
@@ -4417,6 +4398,7 @@ def get_booklets_for_teacher(teacher, db: Session):
             if b["id"] in granted_ids or b["term"] == current_term.strip().lower()
         ],
         "answer_files": booklets,
+        "other_ids": {f["id"] for f in files} - {b["id"] for b in booklets},
         "pending_ids": {
             file_id for file_id, access in requests.items()
             if access.status == "pending"
@@ -4531,6 +4513,19 @@ def request_booklet_access(
     else:
         print(f"[WARNING] No centre admin email for centre '{teacher.center_code}'")
     return {"status": "pending"}
+
+
+@app.get("/booklet-folders")
+def list_booklet_folders(request: Request, db: Session = Depends(get_db)):
+    """The class and year folders that hold booklets, for a centre admin to
+    check that their class names match."""
+    admin = get_logged_in_centre_admin(request, db)
+    try:
+        folders = list_drive_items("application/vnd.google-apps.folder")
+    except HttpError as e:
+        print(f"ERROR: Failed to list booklet folders: {e}")
+        raise HTTPException(status_code=502, detail="Google Drive did not answer.")
+    return {"folders": booklet_folders(folders, *booklet_place(admin.center_code, db))}
 
 
 @app.get("/booklet-access-requests")
@@ -5850,17 +5845,9 @@ def strip_markdown(text: str) -> str:
 def place_for_centre(db: Session, center_code: Optional[str]) -> tuple:
     """Country and state for a chat. The one franchise location is the backup
     for a centre that isn't known."""
-    try:
-        # A savepoint, so an error here can't undo the chat's unsaved changes
-        with db.begin_nested():
-            centre = db.execute(text(
-                "SELECT time_zone, address FROM centers WHERE center_code = :code"
-            ), {"code": center_code}).first()
-        place = centre and centre_place(centre.time_zone, centre.address)
-        if place:
-            return place
-    except Exception as error:
-        print(f"[CENTRE] Place not found ({type(error).__name__})")
+    place = centre_place(*centre_zone_and_address(db, center_code))
+    if place:
+        return place
     row = db.query(FranchiseLocation).first()
     return (row.country or "", row.state or "") if row else ("", "")
 
@@ -6224,7 +6211,8 @@ async def search_pdfs(
     # Keep one copy for the whole request, in case the index is rebuilt meanwhile.
     booklet_index, booklet_chunks = FAISS_INDEX, FAISS_METADATA
     allowed_chunks = match_chunks_to_booklets(
-        booklet_chunks, answer_pdf_files, normalize_pdf_name
+        booklet_chunks, answer_pdf_files, normalize_pdf_name,
+        allowed_pdf_data["other_ids"] if allowed_pdf_data else ()
     )
     print(f"[DEBUG] allowed_chunks count = {len(allowed_chunks)}")
 
@@ -7480,7 +7468,7 @@ async def upload_users(file: UploadFile = File(...), db: Session = Depends(get_d
         # --- Grant Google Drive access ---
         for u in users_to_add:
             try:
-              give_drive_access(DEMO_FOLDER_ID, u.email, role="reader", db=db)
+              give_drive_access(u.email, role="reader", db=db)
               print(f"DEBUG: Drive access granted -> {u.email}")
             except Exception as e:
               print(f"ERROR: Failed to grant Drive access: {u.email} -> {e}")
@@ -7625,7 +7613,7 @@ async def upload_users(file: UploadFile = File(...), db: Session = Depends(get_d
         # --- Grant Google Drive access ---
         for u in users_to_add:
             try:
-                give_drive_access(DEMO_FOLDER_ID, u.email, role="reader", db=db)
+                give_drive_access(u.email, role="reader", db=db)
                 print(f"DEBUG: Granted Drive access to {u.email}")
             except Exception as e:
                 print(f"ERROR: Failed to give Drive access to {u.email}: {e}")
@@ -8044,8 +8032,8 @@ async def create_vectorstores():
 
     try:
         # Step 1: List all PDFs in the folder
-        print(f"[DEBUG] Calling list_pdfs with DEMO_FOLDER_ID: {DEMO_FOLDER_ID}")
-        all_pdfs = list_pdfs(DEMO_FOLDER_ID)
+        print("[DEBUG] Listing the booklets of every country")
+        all_pdfs = list_booklet_pdfs()
         print(f"[DEBUG] list_pdfs returned {len(all_pdfs)} PDFs:")
         for idx, pdf in enumerate(all_pdfs, start=1):
             print(f"    [{idx}] {pdf}")
@@ -8085,7 +8073,7 @@ def upload_embeddings_to_db(db: Session = Depends(get_db)):
         # Step 0: Fetch PDFs
         print("[DEBUG] Fetching PDF list from Google Drive...")
 
-        all_pdfs = list_pdfs(DEMO_FOLDER_ID)
+        all_pdfs = list_booklet_pdfs()
 
         if not all_pdfs:
             raise HTTPException(status_code=404, detail="No PDFs found in Google Drive.")
