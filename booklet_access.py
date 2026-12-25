@@ -255,6 +255,31 @@ def all_term_booklets(folders, files, root_id):
     return booklets
 
 
+def booklet_folders(folders, root_id):
+    """The terms that have a folder, for each class and year with a folder.
+
+    Students find their booklets by class and year name, so this shows an
+    admin which names will work. folders is a flat list from Drive, as in
+    all_term_booklets.
+    """
+    inside = {}
+    for folder in folders:
+        for parent_id in folder.get("parents") or []:
+            inside.setdefault(parent_id, []).append(folder)
+    return [
+        {
+            "program": program["name"].strip(),
+            "year": year["name"].strip(),
+            "terms": sorted(
+                term["name"].strip() for term in inside.get(year["id"], [])
+                if re.fullmatch(r"term\s*\d+", term["name"].strip().lower())
+            ),
+        }
+        for program in inside.get(root_id, [])
+        for year in inside.get(program["id"], [])
+    ]
+
+
 def named_class_and_year(query, booklets):
     """Keep the booklets of the class and year a teacher names, if any."""
     text = query.lower()

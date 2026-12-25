@@ -11,6 +11,7 @@ from booklet_access import (
     access_has_ended,
     access_is_open,
     all_term_booklets,
+    booklet_folders,
     asks_what_is_covered,
     booklet_overview,
     booklets_for_page,
@@ -415,3 +416,19 @@ def test_the_open_page_is_saved_between_messages():
     source = search_source()
     assert "state = dict(conversation.conversation_state)" in source
     assert "conversation.conversation_state = state\n" not in source
+
+
+def test_admins_see_which_class_and_year_folders_exist():
+    folders = FOLDERS + [{"id": "f2", "name": " Year 2 ", "parents": ["f"]}]
+    assert booklet_folders(folders, "root") == [
+        {"program": "Foundational", "year": "Year 1", "terms": ["Term 3", "Term 4"]},
+        {"program": "Foundational", "year": "Year 2", "terms": []},
+        {"program": "Selective", "year": "Year 5", "terms": ["Term 4"]},
+        {"program": "Selective Writing", "year": "Year 5", "terms": ["Term 4"]},
+    ]
+
+
+def test_only_a_centre_admin_may_list_the_folders():
+    source = MAIN.read_text(encoding="utf-8")
+    endpoint = source.split("def list_booklet_folders(")[1].split("@app.")[0]
+    assert endpoint.index("get_logged_in_centre_admin(request, db)") < endpoint.index("list_drive_items(")

@@ -84,6 +84,7 @@ from booklet_access import (
     access_has_ended,
     access_is_open,
     all_term_booklets,
+    booklet_folders,
     asks_what_is_covered,
     booklet_overview,
     booklets_for_page,
@@ -4531,6 +4532,19 @@ def request_booklet_access(
     else:
         print(f"[WARNING] No centre admin email for centre '{teacher.center_code}'")
     return {"status": "pending"}
+
+
+@app.get("/booklet-folders")
+def list_booklet_folders(request: Request, db: Session = Depends(get_db)):
+    """The class and year folders that hold booklets, for a centre admin to
+    check that their class names match."""
+    get_logged_in_centre_admin(request, db)
+    try:
+        folders = list_drive_items("application/vnd.google-apps.folder")
+    except HttpError as e:
+        print(f"ERROR: Failed to list booklet folders: {e}")
+        raise HTTPException(status_code=502, detail="Google Drive did not answer.")
+    return {"folders": booklet_folders(folders, DEMO_FOLDER_ID)}
 
 
 @app.get("/booklet-access-requests")
