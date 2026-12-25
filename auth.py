@@ -48,6 +48,8 @@ TOKEN_ISSUER = "gemkids"
 PUBLIC_PATHS = {
     "/",
     "/auth/audit",
+    # Opened by the outside monitor (see up_check.py)
+    "/up",
     # Logins and one-time codes
     "/login-GemKidsAcademyChatbot",
     "/login",

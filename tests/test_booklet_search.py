@@ -183,7 +183,8 @@ def test_the_app_starts_and_finds_the_right_booklet_page(main):
     db.commit()
     db.close()
 
-    with TestClient(main.app):  # startup builds the search index
+    with TestClient(main.app) as client:  # startup builds the search index
+        assert client.get("/up").json() == {"status": "ok"}  # the outside monitor's page
         assert main.FAISS_INDEX.ntotal == 3
         question = np.array([main.embedding_model.embed_query("the largest planet")], dtype="float32")
         faiss.normalize_L2(question)

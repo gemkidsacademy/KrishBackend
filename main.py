@@ -74,6 +74,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import ai_models
 import service_health
+import up_check
 import speech
 from auth import AuthMiddleware, issue_token, request_claims
 from visitor_time import date_rule, visitor_now
@@ -302,6 +303,7 @@ DATABASE_URL = os.environ.get("DATABASE_URL") or (
 )
 
 engine = create_engine(DATABASE_URL)
+app.include_router(up_check.create_router(engine))
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
