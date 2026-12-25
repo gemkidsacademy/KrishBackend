@@ -57,3 +57,14 @@ def centre_place(time_zone, address):
     elif country == "US":
         state = _state_in(address, US_STATES)
     return pytz.country_names[country], state
+
+
+def centre_codes(time_zone, address):
+    """The centre's country and state as short codes, such as ("AU", "VIC").
+    The state can be empty. None if the centre's country can't be told."""
+    place = centre_place(time_zone, address)
+    if place is None:
+        return None
+    country = COUNTRY_OF_ZONE[time_zone.strip()]
+    states = {"AU": AUSTRALIAN_STATES, "US": US_STATES}.get(country, {})
+    return country, next((code for code, name in states.items() if name == place[1]), "")

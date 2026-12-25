@@ -11,10 +11,19 @@ Rules, set by Gem on 24 Dec 2026:
   booklet from another term they ask their centre admins, whose approval opens
   that one booklet for 7 days. Answers may explain from every term.
 
-No third-party imports, so the tests run without the rest of the app.
+Set by Gem on 25 Dec 2026:
+- Each country has one main folder, shared by its states.
+- A state can have its own version of a class, year or term folder, named with
+  its short code: "Selective-VIC", "Year 3-VIC". Its centres use that one, and
+  the plain folder where there is none. Other states never see it. Gem AI shows
+  the plain names only.
+
+Imports nothing from the rest of the app, so the tests run without it.
 """
 import re
 from datetime import timedelta
+
+from centre_place import AUSTRALIAN_STATES, US_STATES
 
 ACCESS_DAYS = 7
 
@@ -29,7 +38,32 @@ def _term_number(text):
     return int(match.group(1)) if match else None
 
 
-def find_term_folders(list_subfolders, root_id, class_names, year, current_term):
+def main_folders(settings, australia):
+    """The main booklet folder of each country, by country code.
+
+    Another country's folder comes from a setting such as BOOKLETS_FOLDER_US,
+    which holds the folder's link or id.
+    """
+    folders = {"AU": australia}
+    for name, value in settings.items():
+        country = re.fullmatch(r"BOOKLETS_FOLDER_([A-Z]{2})", name)
+        folder = re.search(r"(?:/folders/|^)([\w-]{10,})", value.strip())
+        if country and folder:
+            folders[country.group(1)] = folder.group(1)
+    return folders
+
+
+def split_state(name):
+    """("Year 3", "VIC") for "Year 3-VIC", and ("Year 3", "") for "Year 3"."""
+    name = name.strip()
+    found = re.fullmatch(r"(.*\S)\s*[-\u2013]\s*([A-Za-z]{2,3})", name)
+    code = found.group(2).upper() if found else ""
+    if code in AUSTRALIAN_STATES or code in US_STATES:
+        return found.group(1), code
+    return name, ""
+
+
+def find_term_folders(list_subfolders, root_id, class_names, year, current_term, state=""):
     """Find a student's term folders: root -> class -> year -> every term.
 
     list_subfolders(folder_id) returns [{"id", "name"}, ...]. Only the folders
@@ -37,28 +71,34 @@ def find_term_folders(list_subfolders, root_id, class_names, year, current_term)
     to Google. Folders that are not terms are left out.
 
     Returns ({folder_id: term_name}, class_name) for the first class that has
-    the current term, else the first that has any term, else ({}, None).
+    the current term, else the first that has any term, else ({}, None). A term
+    can have several folders; the state's own ones come first.
     """
-    def children(folder_id):
-        return {
-            folder["name"].strip().lower(): folder["id"]
-            for folder in list_subfolders(folder_id)
-        }
+    def children(folder_ids):
+        found = {}
+        for folder_id in folder_ids:
+            folders = [(*split_state(f["name"]), f["id"]) for f in list_subfolders(folder_id)]
+            for wanted in dict.fromkeys((state, "")):
+                for name, folder_state, child_id in folders:
+                    if folder_state == wanted:
+                        found.setdefault(name.lower(), []).append(child_id)
+        return found
 
-    class_folders = children(root_id)
+    class_folders = children([root_id] if root_id else [])
+    year = split_state(year)[0]
     fallback = ({}, None)
 
     for class_name in class_names:
-        class_id = class_folders.get(class_name)
-        year_id = children(class_id).get(year) if class_id else None
-        if not year_id:
+        years = children(class_folders.get(split_state(class_name)[0], []))
+        if year not in years:
             print(f"WARNING: No Drive folder for '{class_name}' -> '{year}'.")
             continue
 
         terms = {
             folder_id: name
-            for name, folder_id in children(year_id).items()
+            for name, folder_ids in children(years[year]).items()
             if name == current_term or re.fullmatch(r"term\s*\d+", name)
+            for folder_id in folder_ids
         }
         if current_term in terms.values():
             return terms, class_name
@@ -68,6 +108,32 @@ def find_term_folders(list_subfolders, root_id, class_names, year, current_term)
             fallback = (terms, class_name)
 
     return fallback
+
+
+def booklets_in_folders(files, term_folders):
+    """The booklets of each term, from its first folder that has any.
+
+    files are Drive items with "parents", term_folders as find_term_folders
+    returns it. Returns the booklets, and the ids of the files passed over
+    because the state has its own.
+    """
+    in_folder = {}
+    for pdf in files:
+        folder_id = next(p for p in pdf["parents"] if p in term_folders)
+        in_folder.setdefault(folder_id, set()).add(pdf["id"])
+
+    chosen = {}
+    for folder_id, term in term_folders.items():
+        if folder_id in in_folder and term not in chosen.values():
+            chosen[folder_id] = term
+    used = {
+        file_id: term for folder_id, term in chosen.items() for file_id in in_folder[folder_id]
+    }
+    booklets = [
+        {"id": f["id"], "name": f["name"], "mimeType": f["mimeType"], "term": used[f["id"]]}
+        for f in files if f["id"] in used
+    ]
+    return booklets, {f["id"] for f in files} - set(used)
 
 
 def _wanted_term(query, current_term):
@@ -218,12 +284,13 @@ def booklet_overview(chunks_by_booklet, max_characters=40000):
     return "\n\n".join(parts)
 
 
-def all_term_booklets(folders, files, root_id):
+def all_term_booklets(folders, files, root_id, state=""):
     """Every booklet at root -> class -> year -> term, for teachers.
 
     folders and files are flat lists from Drive with "id", "name" and
     "parents", so that all of them can be read in a few calls instead of one
-    call for each folder. Anything outside a "Term N" folder is left out.
+    call for each folder. Anything outside a "Term N" folder is left out, and
+    so is another state's version, or a plain one that the state has its own of.
     """
     by_id = {folder["id"]: folder for folder in folders}
 
@@ -232,6 +299,7 @@ def all_term_booklets(folders, files, root_id):
         return by_id.get(ids[0]) if ids else None
 
     booklets = []
+    best = {}  # the most state-specific folder of each class, year and term
     for pdf in files:
         term = parent(pdf)
         year = parent(term) if term else None
@@ -239,45 +307,50 @@ def all_term_booklets(folders, files, root_id):
         if not class_folder or root_id not in (class_folder.get("parents") or []):
             continue
 
-        term_name = term["name"].strip().lower()
-        if not re.fullmatch(r"term\s*\d+", term_name):
+        place, states = zip(*(split_state(f["name"]) for f in (class_folder, year, term)))
+        term_name = place[2].lower()
+        if not re.fullmatch(r"term\s*\d+", term_name) or set(states) - {"", state}:
             continue
 
-        place = [f["name"].strip() for f in (class_folder, year, term)]
-        booklets.append({
+        key = tuple(name.lower() for name in place)
+        own = tuple(bool(folder_state) for folder_state in states)
+        best[key] = max(own, best.get(key, own))
+        booklets.append((key, own, {
             "id": pdf["id"],
             "name": pdf["name"],
-            "class": place[0].lower(),
-            "year": place[1].lower(),
+            "class": key[0],
+            "year": key[1],
             "term": term_name,
             "label": f"{', '.join(place)}: {pdf['name']}",
-        })
-    return booklets
+        }))
+    return [booklet for key, own, booklet in booklets if own == best[key]]
 
 
-def booklet_folders(folders, root_id):
+def booklet_folders(folders, root_id, state=""):
     """The terms that have a folder, for each class and year with a folder.
 
     Students find their booklets by class and year name, so this shows an
     admin which names will work. folders is a flat list from Drive, as in
-    all_term_booklets.
+    all_term_booklets. A state's own folders are listed under the plain name.
     """
     inside = {}
     for folder in folders:
-        for parent_id in folder.get("parents") or []:
-            inside.setdefault(parent_id, []).append(folder)
-    return [
-        {
-            "program": program["name"].strip(),
-            "year": year["name"].strip(),
-            "terms": sorted(
-                term["name"].strip() for term in inside.get(year["id"], [])
-                if re.fullmatch(r"term\s*\d+", term["name"].strip().lower())
-            ),
-        }
-        for program in inside.get(root_id, [])
-        for year in inside.get(program["id"], [])
-    ]
+        name, folder_state = split_state(folder["name"])
+        if folder_state in ("", state):
+            for parent_id in folder.get("parents") or []:
+                inside.setdefault(parent_id, []).append((name, folder["id"]))
+
+    found = {}
+    for program, program_id in inside.get(root_id, []):
+        for year, year_id in inside.get(program_id, []):
+            entry = found.setdefault(
+                (program.lower(), year.lower()), {"program": program, "year": year, "terms": set()}
+            )
+            entry["terms"].update(
+                term for term, _ in inside.get(year_id, [])
+                if re.fullmatch(r"term\s*\d+", term.lower())
+            )
+    return [{**entry, "terms": sorted(entry["terms"])} for entry in found.values()]
 
 
 def named_class_and_year(query, booklets):
@@ -334,13 +407,14 @@ def _file_id(url):
     return None
 
 
-def match_chunks_to_booklets(chunks, allowed_files, normalize_name):
+def match_chunks_to_booklets(chunks, allowed_files, normalize_name, other_ids=()):
     """Map the position of each usable chunk to the booklet it comes from.
 
     A booklet is matched by its Drive file id. Only when no chunk has that id
     (the file was uploaded again, or the link is missing) is its name used,
     and then never for a chunk whose id is another of the student's booklets.
-    Chunks from any other booklet are left out.
+    Chunks from any other booklet are left out. other_ids are files that are
+    known to be other booklets, such as another state's with the same name.
     """
     allowed_ids = {booklet["id"] for booklet in allowed_files}
     by_id = {}
@@ -349,7 +423,7 @@ def match_chunks_to_booklets(chunks, allowed_files, normalize_name):
         file_id = _file_id(chunk.get("pdf_link"))
         if file_id in allowed_ids:
             by_id.setdefault(file_id, []).append(position)
-        else:
+        elif file_id not in other_ids:
             name = normalize_name(chunk.get("pdf_name") or "")
             by_name.setdefault(name, []).append(position)
 
