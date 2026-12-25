@@ -24,8 +24,10 @@ AUTH_MODE          ``off``     - do nothing.
                                  See them at ``GET /auth/audit``.
                    ``enforce`` - reject requests without a valid token (401).
 
-Switch to ``enforce`` only once ``/auth/audit`` shows no tokenless requests
-from the websites for a few days.
+AUTH_MODE also covers whose details a login may open: see access_rules.py.
+
+Switch to ``enforce`` only once ``/auth/audit`` shows no tokenless or not
+allowed requests from the websites for a few days.
 """
 
 from __future__ import annotations
@@ -164,6 +166,9 @@ def is_public(path: str) -> bool:
 _audit_lock = threading.Lock()
 _audit_counts: Counter = Counter()
 _audit_started = time.time()
+# Counts of requests for something that isn't the login's own (access_rules.py),
+# by "METHOD endpoint", kind of login and reason. Never personal data.
+_not_allowed_counts: Counter = Counter()
 
 
 def _record_missing(method: str, path: str) -> None:
@@ -171,13 +176,23 @@ def _record_missing(method: str, path: str) -> None:
         _audit_counts[f"{method} {path}"] += 1
 
 
+def record_not_allowed(endpoint: str, kind: Optional[str], reason: str) -> None:
+    with _audit_lock:
+        _not_allowed_counts[(endpoint, kind, reason)] += 1
+
+
 def audit_report() -> dict:
     with _audit_lock:
         rows = _audit_counts.most_common()
+        not_allowed = _not_allowed_counts.most_common()
     return {
         "mode": auth_mode(),
         "since_unix": int(_audit_started),
         "tokenless_requests": [{"endpoint": k, "count": v} for k, v in rows],
+        "not_allowed_requests": [
+            {"endpoint": endpoint, "login": kind, "reason": reason, "count": count}
+            for (endpoint, kind, reason), count in not_allowed
+        ],
     }
 
 

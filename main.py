@@ -60,6 +60,7 @@ from html import escape as html_escape
 
 import json
 import os
+import secrets
 
 
 
@@ -77,6 +78,8 @@ import service_health
 import up_check
 import speech
 from auth import AuthMiddleware, issue_token, request_claims
+import login_codes
+from access_rules import chatting_student, create_access_check
 from visitor_time import date_rule, visitor_now
 from centre_place import centre_codes, centre_place
 from booklet_access import (
@@ -200,7 +203,11 @@ async def lifespan(app: FastAPI):
 
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan,
+    # Whose details each login may open (see access_rules.py).
+    dependencies=[Depends(create_access_check(lambda: SessionLocal(), globals()))],
+)
 
 
 
@@ -611,6 +618,16 @@ class Student(Base):
         String,
         nullable=False
     )
+    is_active = Column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="true"
+    )
+
+
+# Said to a student marked inactive, and to a parent whose children all are.
+NO_LONGER_ACTIVE = "This account is no longer active. Please contact your centre."
 
 
 class KnowledgeBaseResponse(BaseModel):
@@ -838,7 +855,7 @@ def get_db():
 
 # Generate OTP
 def generate_otp():
-    return random.randint(100000, 999999)
+    return 100000 + secrets.randbelow(900000)
 #log openai api usage
 def log_openai_usage(
     db: Session,
@@ -1603,6 +1620,7 @@ def send_otp_endpoint(
         student = (
             db.query(Student)
             .filter(func.lower(Student.parent_email) == email)
+            .order_by(Student.is_active.desc())
             .first()
         )
 
@@ -1613,6 +1631,9 @@ def send_otp_endpoint(
                 detail="Email not found"
             )
 
+        if not student.is_active:
+            raise HTTPException(status_code=404, detail=NO_LONGER_ACTIVE)
+
         print(f"[DEBUG] Found student '{student.name}' with parent email {student.parent_email}")
 
     else:
@@ -1621,6 +1642,7 @@ def send_otp_endpoint(
     # --------------------------------------------------
     # Generate OTP
     # --------------------------------------------------
+    login_codes.allow_new_code(email)
     otp = generate_otp()
     print("[DEBUG] Generated OTP")
 
@@ -2014,6 +2036,7 @@ def verify_otp(
         student = (
             db.query(Student)
             .filter(Student.parent_email == email)
+            .order_by(Student.is_active.desc())
             .first()
         )
 
@@ -2024,36 +2047,13 @@ def verify_otp(
                 detail="User not found"
             )
 
+        if not student.is_active:
+            raise HTTPException(status_code=404, detail=NO_LONGER_ACTIVE)
+
     # --------------------------------------------------
     # Retrieve OTP record
     # --------------------------------------------------
-    record = otp_store.get(email)
-
-    if not record:
-        print(f"[WARNING] No OTP record found for {email}")
-        raise HTTPException(
-            status_code=400,
-            detail="OTP not sent"
-        )
-
-    if time.time() > record["expiry"]:
-        print(f"[WARNING] OTP for {email} has expired")
-        otp_store.pop(email, None)
-
-        raise HTTPException(
-            status_code=400,
-            detail="OTP expired"
-        )
-
-    if str(data.otp) != str(record["otp"]):
-        print(
-            f"[WARNING] Entered OTP ({data.otp}) does not match stored OTP ({record['otp']})"
-        )
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid OTP"
-        )
+    login_codes.check_code(otp_store, email, data.otp)
 
     print(f"[INFO] OTP for {email} is valid")
 
@@ -2253,6 +2253,9 @@ def login(
             status_code=401,
             detail="Invalid ID or password"
         )
+
+    if not student.is_active:
+        raise HTTPException(status_code=401, detail=NO_LONGER_ACTIVE)
 
     print(f"[INFO] Student '{student.name}' logged in")
 
@@ -6124,11 +6127,7 @@ async def search_pdfs(
         )
         audience = "a teacher at a tutoring academy for school students"
     else:
-        student = (
-            db.query(Student)
-            .filter(Student.name == user_id)
-            .first()
-        )
+        student = chatting_student(db, request_claims(request), user_id, Student)
         if student:
             audience = f"a {student.class_name} student in {student.student_year}"
 
@@ -6148,6 +6147,8 @@ async def search_pdfs(
         conversation_uuid=conversation_uuid,
         student=student
     )
+    if conversation.student_id != student.student_id:
+        raise HTTPException(status_code=403, detail="This chat belongs to someone else.")
     if conversation.conversation_state is None:
         conversation.conversation_state = {}
     # A copy, because the database only saves a value that is a new object
